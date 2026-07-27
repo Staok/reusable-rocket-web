@@ -1,0 +1,968 @@
+/**
+ * 任务求解器：一次性把整条飞行剖面解算完，输出可回放的轨迹、事件与战报。
+ *
+ * 「先解算，后回放」而非「实时步进」，带来三个原版拿不到的能力：
+ *   · 时间轴可以拖动、倒带、变速 —— 物理步长与渲染帧率彻底解耦；
+ *   · 反推点火时长可以用打靶法反解 —— 实时模拟负担不起十几次重复积分，
+ *     而这正是让一级真正落回着陆场（而非以数百 m/s 撞地）的关键；
+ *   · 内核是纯函数，可以在 Node 里做单元测试，不需要图形环境。
+ */
+
+import { EARTH_RADIUS, G0 } from './constants';
+import {
+  COAST, airRelativeVelocity, dynamicPressure, gravityAccel, rk4Step, throttleForBurn,
+  RETRO_DRAG_CD, type BodyForces, type BodyState, type Control,
+} from './dynamics';
+import {
+  altitudeOf, carriedVelocity, circularVelocity, ecefFromLatLon, ecefToEci,
+  enuFrame, omegaFor, orbitElements, type OrbitElements,
+} from './geo';
+import {
+  ascentDirection, circularizeDirection, deorbitDirection, flightPathAngle,
+  landingControl, reentryBurnThrottle, retrogradeDirection, stage2AscentDirection,
+  type LateralMode,
+} from './guidance';
+import { dot, lincomb, norm, normalize, rejectFrom, rotateZ, scale, sub, type Vec3 } from './vec3';
+import { isRTLS, thrustAt, type GuidanceConfig, type Stage, type Vehicle } from './vehicle';
+
+// ── 时序常数 ───────────────────────────────────────────────────────────────
+/** 一级关机到级间分离的间隔 [s] */
+const MECO_TO_SEPARATION = 3;
+/** 分离到二级点火的间隔 [s] */
+const SEPARATION_TO_IGNITION = 4;
+/** 二级入轨到荷载部署的间隔 [s] */
+const ORBIT_TO_DEPLOY = 20;
+/** 荷载部署到二级离轨点火的间隔 [s]（留出安全距离） */
+const DEPLOY_TO_DEORBIT = 240;
+
+// ── 数据结构 ───────────────────────────────────────────────────────────────
+
+export interface BodyFrame {
+  pos: Vec3;
+  vel: Vec3;
+  mass: number;
+  throttle: number;
+  /** 推力方向单位矢量；关机时退化为箭体朝向 */
+  dir: Vec3;
+  alt: number;
+  /** 相对大气的速度大小 [m/s] */
+  speed: number;
+  /** 动压 [Pa] */
+  q: number;
+  /** 过载 [g]，仅计推力贡献 */
+  accelG: number;
+}
+
+export interface Track {
+  times: number[];
+  frames: BodyFrame[];
+}
+
+export interface MissionEvent {
+  t: number;
+  key: string;
+  label: string;
+  detail: string;
+}
+
+export interface LandingReport {
+  attempted: boolean;
+  success: boolean;
+  /** 落点到着陆场中心的水平距离 [m] */
+  missDistance: number;
+  touchdownSpeed: number;
+  propellantLeft: number;
+  reason: string;
+}
+
+export interface MissionReport {
+  orbitAchieved: boolean;
+  orbit: OrbitElements;
+  targetOrbitAlt: number;
+  payloadDelivered: boolean;
+  maxQ: number;
+  maxQTime: number;
+  maxQAlt: number;
+  maxAccelG: number;
+  mecoTime: number;
+  mecoAlt: number;
+  mecoSpeed: number;
+  stage1: LandingReport;
+  stage2: LandingReport;
+  duration: number;
+  /** 解算耗时 [ms] */
+  solveMs: number;
+}
+
+export interface MissionSolution {
+  vehicle: Vehicle;
+  omega: number;
+  /** 各飞行体的轨迹，时间单调递增 */
+  stack: Track;
+  upper: Track;
+  booster: Track;
+  payload: Track;
+  events: MissionEvent[];
+  report: MissionReport;
+  /** 地固系中的发射场与着陆场位置 */
+  launchSiteEcef: Vec3;
+  padS1Ecef: Vec3;
+  padS2Ecef: Vec3 | null;
+  duration: number;
+}
+
+// ── 轨迹记录 ───────────────────────────────────────────────────────────────
+
+const emptyTrack = (): Track => ({ times: [], frames: [] });
+
+/** 二分查找 + 线性插值：取任意时刻的飞行体状态。超出区间则钳到端点。 */
+export function sampleTrack(track: Track, t: number): BodyFrame | null {
+  const n = track.times.length;
+  if (n === 0) return null;
+  if (t <= track.times[0]) return track.frames[0];
+  if (t >= track.times[n - 1]) return track.frames[n - 1];
+
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (track.times[mid] <= t) lo = mid;
+    else hi = mid;
+  }
+  const t0 = track.times[lo];
+  const t1 = track.times[hi];
+  const a = track.frames[lo];
+  const b = track.frames[hi];
+  const k = t1 > t0 ? (t - t0) / (t1 - t0) : 0;
+  const mix = (x: number, y: number) => x + (y - x) * k;
+  return {
+    pos: [mix(a.pos[0], b.pos[0]), mix(a.pos[1], b.pos[1]), mix(a.pos[2], b.pos[2])],
+    vel: [mix(a.vel[0], b.vel[0]), mix(a.vel[1], b.vel[1]), mix(a.vel[2], b.vel[2])],
+    mass: mix(a.mass, b.mass),
+    throttle: k < 0.5 ? a.throttle : b.throttle,
+    dir: k < 0.5 ? a.dir : b.dir,
+    alt: mix(a.alt, b.alt),
+    speed: mix(a.speed, b.speed),
+    q: mix(a.q, b.q),
+    accelG: mix(a.accelG, b.accelG),
+  };
+}
+
+/** 轨迹是否在时刻 t 处存在（渲染层据此决定是否显示该飞行体）。 */
+export const trackActiveAt = (track: Track, t: number): boolean =>
+  track.times.length > 0
+  && t >= track.times[0] - 1e-9
+  && t <= track.times[track.times.length - 1] + 1e-9;
+
+// ── 积分驱动 ───────────────────────────────────────────────────────────────
+
+type ControlFn = (b: BodyState, t: number) => Control;
+type StopFn = (b: BodyState, t: number) => string | null;
+
+/** 按高度与是否点火选择积分步长：稠密大气与着陆段细，轨道滑行段粗。 */
+function stepSize(alt: number, powered: boolean): number {
+  if (alt < 3_000) return 0.02;
+  if (alt < 80_000) return powered ? 0.05 : 0.1;
+  if (alt < 200_000) return 0.25;
+  return powered ? 0.5 : 2;
+}
+
+/** 记录间隔：保证回放插值足够平滑，同时不让轨道滑行段撑爆内存。 */
+function recordInterval(alt: number): number {
+  if (alt < 3_000) return 0.1;
+  if (alt < 200_000) return 0.25;
+  return 2;
+}
+
+interface PropagateOptions {
+  forces: BodyForces;
+  control: ControlFn;
+  stop: StopFn;
+  /** 相对起始时刻的最长积分时间 [s] */
+  maxDuration: number;
+  /** 传入则记录轨迹 */
+  track?: Track;
+}
+
+interface PropagateResult {
+  body: BodyState;
+  t: number;
+  reason: string;
+}
+
+function makeFrame(b: BodyState, c: Control, f: BodyForces): BodyFrame {
+  const alt = altitudeOf(b.pos);
+  const thrust = f.stage && c.throttle > 0
+    ? thrustAt(f.stage, alt, f.landingEngines) * c.throttle
+    : 0;
+  return {
+    pos: [b.pos[0], b.pos[1], b.pos[2]],
+    vel: [b.vel[0], b.vel[1], b.vel[2]],
+    mass: b.mass,
+    throttle: c.throttle,
+    dir: [c.dir[0], c.dir[1], c.dir[2]],
+    alt,
+    speed: norm(airRelativeVelocity(b.pos, b.vel, f.omega)),
+    q: dynamicPressure(b.pos, b.vel, f.omega),
+    accelG: b.mass > 0 ? thrust / b.mass / G0 : 0,
+  };
+}
+
+function record(track: Track, t: number, b: BodyState, c: Control, f: BodyForces): void {
+  track.times.push(t);
+  track.frames.push(makeFrame(b, c, f));
+}
+
+/**
+ * 通用积分驱动：给定受力配置、制导律与停止条件，推进到停止或超时。
+ * 上升、反推、再入、着陆全部复用这一个循环。
+ */
+function propagate(start: BodyState, t0: number, opt: PropagateOptions): PropagateResult {
+  let b = start;
+  let t = t0;
+  const end = t0 + opt.maxDuration;
+  let nextRecord = t0;
+
+  const stopNow = opt.stop(b, t);
+  if (stopNow) {
+    if (opt.track) record(opt.track, t, b, opt.control(b, t), opt.forces);
+    return { body: b, t, reason: stopNow };
+  }
+
+  while (t < end) {
+    const alt = altitudeOf(b.pos);
+    let c = opt.control(b, t);
+    const dt = Math.min(stepSize(alt, c.throttle > 0), end - t);
+    if (c.throttle > 0) {
+      c = { throttle: throttleForBurn(b, opt.forces, c.throttle, dt), dir: c.dir };
+    }
+
+    if (opt.track && t >= nextRecord - 1e-9) {
+      record(opt.track, t, b, c, opt.forces);
+      nextRecord = t + recordInterval(alt);
+    }
+
+    b = rk4Step(b, opt.forces, c, dt);
+    t += dt;
+
+    const reason = opt.stop(b, t);
+    if (reason) {
+      if (opt.track) record(opt.track, t, b, opt.control(b, t), opt.forces);
+      return { body: b, t, reason };
+    }
+  }
+
+  if (opt.track) record(opt.track, t, b, opt.control(b, t), opt.forces);
+  return { body: b, t, reason: 'timeout' };
+}
+
+const ascentForces = (stage: Stage, omega: number): BodyForces => ({
+  stage, landingEngines: false, dragArea: stage.dragArea, dragCd: stage.dragCd, omega,
+});
+
+const inertForces = (omega: number): BodyForces => ({
+  stage: null, landingEngines: false, dragArea: 4, dragCd: 1.2, omega,
+});
+
+const recoveryForces = (stage: Stage, omega: number, landingEngines: boolean): BodyForces => ({
+  stage, landingEngines, dragArea: stage.dragArea, dragCd: RETRO_DRAG_CD, omega,
+});
+
+// ── 上升段 ─────────────────────────────────────────────────────────────────
+
+interface AscentOutcome {
+  separation: { t: number; body: BodyState } | null;
+  deploy: { t: number; body: BodyState; payload: BodyState } | null;
+  orbit: OrbitElements;
+  orbitAchieved: boolean;
+  meco: { t: number; alt: number; speed: number };
+  endTime: number;
+}
+
+/**
+ * 发射台托举：推力不足以克服重量时，火箭被工位托住原地烧燃料。
+ * 这比让它"穿过地面往下掉"诚实得多，也让推重比不足的构型有一个直观可见的结果。
+ * 返回真正离地时刻的状态；推重比本就大于 1 时立即返回，t=0。
+ */
+function padHold(start: BodyState, stage: Stage, floorPropellant: number) {
+  let body = start;
+  let t = 0;
+  const mdot = stage.thrustSL / (stage.ispSL * G0);
+  const weight = () => body.mass * norm(gravityAccel(body.pos));
+  while (stage.thrustSL <= weight() && body.propellant > floorPropellant && t < 900) {
+    const burn = Math.min(mdot * 0.25, body.propellant - floorPropellant);
+    body = { ...body, mass: body.mass - burn, propellant: body.propellant - burn };
+    t += 0.25;
+  }
+  return { body, t };
+}
+
+function solveAscent(
+  v: Vehicle,
+  omega: number,
+  stackTrack: Track,
+  upperTrack: Track,
+  payloadTrack: Track,
+  events: MissionEvent[],
+): AscentOutcome {
+  const g = v.guidance;
+  const launchPos = ecefFromLatLon(g.launchLatitude, 0);
+  const start: BodyState = {
+    pos: launchPos,
+    vel: carriedVelocity(launchPos, omega),
+    mass: v.glow,
+    propellant: v.stage1.propellantTotal,
+  };
+
+  const f1 = ascentForces(v.stage1, omega);
+  const f2 = ascentForces(v.stage2, omega);
+  const mecoAt = v.stage1.propellantRecovery;
+
+  const abort = (
+    t: number, body: BodyState, meco: AscentOutcome['meco'],
+    separation: AscentOutcome['separation'],
+  ): AscentOutcome => ({
+    separation, deploy: null,
+    orbit: orbitElements(body.pos, body.vel), orbitAchieved: false,
+    meco, endTime: t,
+  });
+
+  // —— 发射台约束 ——
+  const hold = padHold(start, v.stage1, mecoAt);
+  if (hold.t > 0) {
+    record(stackTrack, 0, start, { throttle: 1, dir: enuFrame(start.pos).up }, f1);
+    events.push({
+      t: 0, key: 'holddown', label: '推力不足 · 工位托举',
+      detail: `起飞推重比仅 ${v.liftoffTWR.toFixed(2)}，需先烧掉 `
+        + `${((start.propellant - hold.body.propellant) / 1000).toFixed(0)} t 推进剂才能离地`,
+    });
+  }
+  events.push({
+    t: hold.t, key: 'liftoff', label: '点火 · 起飞',
+    detail: `推重比 ${(v.stage1.thrustSL / (hold.body.mass * G0)).toFixed(2)}`,
+  });
+
+  // —— 一级动力飞行，烧到回收预留线为止 ——
+  const ascent1 = propagate(hold.body, hold.t, {
+    forces: f1,
+    control: (b) => ({ throttle: 1, dir: ascentDirection(b.pos, b.vel, g) }),
+    stop: (b) => {
+      if (b.propellant <= mecoAt + 1e-6) return 'meco';
+      if (altitudeOf(b.pos) < -100) return 'crash';
+      return null;
+    },
+    maxDuration: 900,
+    track: stackTrack,
+  });
+
+  const meco = {
+    t: ascent1.t,
+    alt: altitudeOf(ascent1.body.pos),
+    speed: norm(airRelativeVelocity(ascent1.body.pos, ascent1.body.vel, omega)),
+  };
+
+  if (ascent1.reason === 'crash') {
+    events.push({ t: ascent1.t, key: 'fail', label: '飞行失败', detail: '一级未能离开地面' });
+    return abort(ascent1.t, ascent1.body, meco, null);
+  }
+  events.push({
+    t: ascent1.t, key: 'meco', label: '一级关机 MECO',
+    detail: `${(meco.alt / 1000).toFixed(1)} km · ${(meco.speed / 1000).toFixed(2)} km/s`,
+  });
+
+  // —— 关机后短暂滑行，然后级间分离 ——
+  const toSep = propagate(ascent1.body, ascent1.t, {
+    forces: f1,
+    control: () => COAST,
+    stop: (_b, t) => (t >= ascent1.t + MECO_TO_SEPARATION ? 'sep' : null),
+    maxDuration: MECO_TO_SEPARATION,
+    track: stackTrack,
+  });
+  const sepTime = toSep.t;
+  events.push({ t: sepTime, key: 'separation', label: '级间分离', detail: '一级转入回收航段' });
+
+  const separation = {
+    t: sepTime,
+    body: {
+      pos: toSep.body.pos, vel: toSep.body.vel,
+      mass: v.stage1.dryMass + v.stage1.propellantRecovery,
+      propellant: v.stage1.propellantRecovery,
+    } satisfies BodyState,
+  };
+
+  let upper: BodyState = {
+    pos: toSep.body.pos, vel: toSep.body.vel,
+    mass: v.stage2.dryMass + v.stage2.propellantTotal + v.fairingMass + v.payloadMass,
+    propellant: v.stage2.propellantTotal,
+  };
+
+  // —— 分离后滑行到二级点火 ——
+  let r = propagate(upper, sepTime, {
+    forces: f2,
+    control: () => COAST,
+    stop: (_b, t) => (t >= sepTime + SEPARATION_TO_IGNITION ? 'ignite' : null),
+    maxDuration: SEPARATION_TO_IGNITION,
+    track: upperTrack,
+  });
+  upper = r.body;
+  events.push({
+    t: r.t, key: 'mvac', label: '二级点火',
+    detail: `航迹倾角 ${((flightPathAngle(upper.pos, upper.vel) * 180) / Math.PI).toFixed(1)}°，`
+      + '开始向目标远地点定标',
+  });
+
+  // —— 二级动力飞行：抬远地点，途中抛整流罩 ——
+  const s2Reserve = v.stage2.propellantRecovery;
+  const burnToApoapsis = (from: BodyState, t0: number, hasFairing: boolean): PropagateResult =>
+    propagate(from, t0, {
+      forces: f2,
+      control: (b) => ({ throttle: 1, dir: stage2AscentDirection(b.pos, b.vel, g) }),
+      stop: (b) => {
+        if (b.propellant <= s2Reserve + 1e-6) return 'depleted';
+        if (orbitElements(b.pos, b.vel).apoapsisAlt >= g.targetOrbitAlt) return 'apoapsis-set';
+        if (hasFairing && altitudeOf(b.pos) >= v.fairingJettisonAlt) return 'fairing';
+        if (altitudeOf(b.pos) < 0) return 'crash';
+        return null;
+      },
+      maxDuration: 1200,
+      track: upperTrack,
+    });
+
+  r = burnToApoapsis(upper, r.t, v.fairingMass > 0);
+  if (r.reason === 'fairing') {
+    upper = { ...r.body, mass: r.body.mass - v.fairingMass };
+    events.push({
+      t: r.t, key: 'fairing', label: '抛整流罩',
+      detail: `甩掉 ${(v.fairingMass / 1000).toFixed(1)} t 死重`,
+    });
+    r = burnToApoapsis(upper, r.t, false);
+  }
+  upper = r.body;
+
+  if (r.reason === 'crash') {
+    events.push({ t: r.t, key: 'fail', label: '任务失败', detail: '二级能量不足，弹道落回地面' });
+    return abort(r.t, upper, meco, separation);
+  }
+  events.push({
+    t: r.t, key: 'seco1', label: '二级关机 · 远地点已定标',
+    detail: `远地点 ${(orbitElements(upper.pos, upper.vel).apoapsisAlt / 1000).toFixed(0)} km`,
+  });
+
+  // —— 滑行到远地点 ——
+  const coast = propagate(upper, r.t, {
+    forces: f2,
+    control: () => COAST,
+    stop: (b) => {
+      if (dot(b.vel, normalize(b.pos)) <= 0) return 'apoapsis';
+      if (altitudeOf(b.pos) < 0) return 'crash';
+      return null;
+    },
+    maxDuration: 3000,
+    track: upperTrack,
+  });
+  upper = coast.body;
+  if (coast.reason === 'crash') {
+    events.push({ t: coast.t, key: 'fail', label: '任务失败', detail: '弹道未能出大气层' });
+    return abort(coast.t, upper, meco, separation);
+  }
+  events.push({
+    t: coast.t, key: 'apoapsis', label: '抵达远地点',
+    detail: `滑行 ${(coast.t - r.t).toFixed(0)} s，准备圆化`,
+  });
+
+  // —— 圆化点火：把近地点抬到目标高度 ——
+  // 上限保护：远地点被推离目标一倍以上说明构型或姿态有问题，继续烧只会把轨道
+  // 拉得更扁，及时停手并如实上报，而不是一路烧到燃料耗尽还宣称"入轨"。
+  const periTarget = g.targetOrbitAlt - Math.max(2000, g.targetOrbitAlt * 0.02);
+  const apoCeiling = g.targetOrbitAlt * 2 + 100_000;
+  const circ = propagate(upper, coast.t, {
+    forces: f2,
+    control: (b) => ({ throttle: 1, dir: circularizeDirection(b.pos, b.vel) }),
+    stop: (b) => {
+      if (b.propellant <= s2Reserve + 1e-6) return 'depleted';
+      const el = orbitElements(b.pos, b.vel);
+      if (el.periapsisAlt >= periTarget) return 'circular';
+      if (el.apoapsisAlt > apoCeiling) return 'overshoot';
+      return null;
+    },
+    maxDuration: 600,
+    track: upperTrack,
+  });
+  upper = circ.body;
+
+  const orbit = orbitElements(upper.pos, upper.vel);
+  const orbitAchieved = orbit.periapsisAlt >= Math.min(140_000, periTarget);
+  events.push({
+    t: circ.t,
+    key: orbitAchieved ? 'orbit' : 'orbit-fail',
+    label: orbitAchieved ? '入轨' : '入轨未达标',
+    detail: `近地点 ${(orbit.periapsisAlt / 1000).toFixed(0)} km · `
+      + `远地点 ${(orbit.apoapsisAlt / 1000).toFixed(0)} km · `
+      + `偏心率 ${orbit.eccentricity.toFixed(4)}`,
+  });
+
+  // —— 部署荷载 ——
+  const toDeploy = propagate(upper, circ.t, {
+    forces: f2,
+    control: () => COAST,
+    stop: (_b, t) => (t >= circ.t + ORBIT_TO_DEPLOY ? 'deploy' : null),
+    maxDuration: ORBIT_TO_DEPLOY,
+    track: upperTrack,
+  });
+  upper = toDeploy.body;
+
+  const payload: BodyState = {
+    pos: upper.pos, vel: upper.vel, mass: v.payloadMass, propellant: 0,
+  };
+  record(payloadTrack, toDeploy.t, payload, COAST, inertForces(omega));
+  upper = { ...upper, mass: upper.mass - v.payloadMass };
+  events.push({
+    t: toDeploy.t, key: 'deploy', label: '荷载部署',
+    detail: `${(v.payloadMass / 1000).toFixed(1)} t 有效载荷释放`,
+  });
+
+  return {
+    separation,
+    deploy: { t: toDeploy.t, body: upper, payload },
+    orbit, orbitAchieved, meco,
+    endTime: toDeploy.t,
+  };
+}
+
+// ── 回收段 ─────────────────────────────────────────────────────────────────
+
+const failedLanding = (reason: string): LandingReport => ({
+  attempted: true, success: false, missDistance: NaN,
+  touchdownSpeed: NaN, propellantLeft: 0, reason,
+});
+
+const noLanding = (reason: string): LandingReport => ({
+  attempted: false, success: false, missDistance: NaN,
+  touchdownSpeed: NaN, propellantLeft: NaN, reason,
+});
+
+/** 把惯性系位置投影到地固系的地表点 —— 用于确定着陆场坐标。 */
+const surfaceEcef = (posEci: Vec3, t: number, omega: number): Vec3 =>
+  scale(normalize(rotateZ(posEci, -omega * t)), EARTH_RADIUS);
+
+/** 水平逆行方向：反推点火沿此方向，纵向弹道基本不受扰动。 */
+function horizontalRetrograde(b: BodyState): Vec3 {
+  const { up, east } = enuFrame(b.pos);
+  const horiz = rejectFrom(b.vel, up);
+  return norm(horiz) > 1 ? scale(normalize(horiz), -1) : scale(east, -1);
+}
+
+interface DescentInput {
+  start: BodyState;
+  t0: number;
+  stage: Stage;
+  padEcef: Vec3;
+  boostbackDuration: number;
+  omega: number;
+  label: string;
+}
+
+interface DescentOptions {
+  lateral: LateralMode;
+  track?: Track;
+  events?: MissionEvent[];
+}
+
+/**
+ * 回收下降段：反推 → 逆行滑行 → 再入减速 → 悬停杀速着陆，直到触地。
+ *
+ * 同一段逻辑跑两种横向模式：
+ *  · velocity —— 只消除水平速度、不追位置，落点即"箭体自然会停在哪里"。
+ *    海上平台就停在这个点（现实中驳船正是开到预测落区去接）。参考弹道与正式下降
+ *    共用同一套垂直律和同样的速度归零逻辑，两者自洽，残差只有几十米。
+ *    原版把着陆场按经纬度写死在配置里，放在弹道学上根本够不到的地方，注定失败。
+ *  · full     —— 正式下降，完整 ZEM/ZEV 把位置残差也修掉，并记录轨迹与事件。
+ */
+function runDescent(
+  input: DescentInput, g: GuidanceConfig, opt: DescentOptions,
+): { body: BodyState; t: number; timedOut: boolean } {
+  const { stage, padEcef, omega } = input;
+  const coastForces = recoveryForces(stage, omega, false);
+  const landForces = recoveryForces(stage, omega, true);
+  const { track, events } = opt;
+  let body = input.start;
+  let t = input.t0;
+
+  // —— 反推点火：推力保持水平逆行 ——
+  if (input.boostbackDuration > 0.1) {
+    const r = propagate(body, t, {
+      forces: coastForces,
+      control: (b) => ({ throttle: 1, dir: horizontalRetrograde(b) }),
+      stop: (b, tt) => {
+        if (tt >= input.t0 + input.boostbackDuration) return 'done';
+        if (b.propellant <= 0) return 'dry';
+        return null;
+      },
+      maxDuration: input.boostbackDuration,
+      track,
+    });
+    body = r.body;
+    t = r.t;
+    events?.push({
+      t: input.t0, key: `${input.label}-boostback`, label: `${input.label} 反推点火`,
+      detail: `掉头返场，燃烧 ${input.boostbackDuration.toFixed(0)} s`,
+    });
+  }
+
+  // —— 逆行滑行至再入窗口 ——
+  const toReentry = propagate(body, t, {
+    forces: coastForces,
+    control: (b) => ({ throttle: 0, dir: retrogradeDirection(b.pos, b.vel, omega) }),
+    stop: (b) => {
+      const alt = altitudeOf(b.pos);
+      if (alt <= 0) return 'ground';
+      if (alt < 70_000 && dot(b.vel, normalize(b.pos)) < 0) return 'reentry';
+      return null;
+    },
+    maxDuration: 4000,
+    track,
+  });
+  body = toReentry.body;
+  t = toReentry.t;
+  if (toReentry.reason === 'ground') return { body, t, timedOut: false };
+
+  // —— 再入减速点火 ——
+  const reentryStart = t;
+  const propellantBefore = body.propellant;
+  const reentry = propagate(body, t, {
+    forces: coastForces,
+    control: (b) => ({
+      throttle: reentryBurnThrottle(
+        norm(airRelativeVelocity(b.pos, b.vel, omega)), altitudeOf(b.pos), stage,
+      ),
+      dir: retrogradeDirection(b.pos, b.vel, omega),
+    }),
+    stop: (b) => (altitudeOf(b.pos) < 40_000 ? 'done' : null),
+    maxDuration: 400,
+    track,
+  });
+  if (reentry.body.propellant < propellantBefore - 1) {
+    events?.push({
+      t: reentryStart, key: `${input.label}-reentry`, label: `${input.label} 再入减速`,
+      detail: '逆行点火，在稠密大气前放掉多余速度',
+    });
+  }
+  body = reentry.body;
+  t = reentry.t;
+
+  // —— 自由下降 + 悬停杀速着陆（点火时机由速度剖面自动决定）——
+  const descentStart = t;
+  const descent = propagate(body, t, {
+    forces: landForces,
+    control: (b, tt) => {
+      const padAt = ecefToEci(padEcef, tt, omega);
+      const c = landingControl(b, padAt, stage, g, omega, opt.lateral);
+      return c.throttle > 0 ? c : { throttle: 0, dir: retrogradeDirection(b.pos, b.vel, omega) };
+    },
+    stop: (b) => (altitudeOf(b.pos) <= 0 ? 'ground' : null),
+    maxDuration: 1200,
+    track,
+  });
+
+  if (track && events) {
+    for (let i = 0; i < track.times.length; i++) {
+      if (track.times[i] >= descentStart && track.frames[i].throttle > 0) {
+        events.push({
+          t: track.times[i], key: `${input.label}-landingburn`,
+          label: `${input.label} 着陆点火`,
+          detail: `${(track.frames[i].alt / 1000).toFixed(1)} km · `
+            + `${track.frames[i].speed.toFixed(0)} m/s`,
+        });
+        break;
+      }
+    }
+  }
+
+  return { body: descent.body, t: descent.t, timedOut: descent.reason === 'timeout' };
+}
+
+/** 只消除水平速度、不追位置时，箭体自然停住的地固系落点。 */
+function naturalLandingSite(input: DescentInput, g: GuidanceConfig): Vec3 {
+  const r = runDescent(input, g, { lateral: 'velocity' });
+  return surfaceEcef(r.body.pos, r.t, input.omega);
+}
+
+/**
+ * 反推点火时长的打靶求解（仅 RTLS 需要）。
+ *
+ * 反推推力保持水平，落点沿航程方向对点火时长单调递减，一维二分法既稳定又快。
+ * 实时模拟负担不起这十几次重复积分 ——「先解算后回放」的架构让它变得廉价，
+ * 这正是一级能真正落回着陆场、而不是以数百 m/s 撞地的关键。
+ */
+function solveBoostbackDuration(
+  base: DescentInput, g: GuidanceConfig, maxBurn: number,
+): number {
+  const frame = enuFrame(base.start.pos);
+  const horiz = rejectFrom(base.start.vel, frame.up);
+  const reference = norm(horiz) > 1 ? normalize(horiz) : frame.east;
+
+  /** 给定反推时长，返回落点相对着陆场沿航程方向的有符号偏差 [m]。 */
+  const missFor = (burn: number): number => {
+    const r = runDescent({ ...base, boostbackDuration: burn }, g, { lateral: 'velocity' });
+    return dot(sub(r.body.pos, ecefToEci(base.padEcef, r.t, base.omega)), reference);
+  };
+
+  if (missFor(0) <= 0) return 0;              // 不点火就已经落在着陆场或更近
+  if (missFor(maxBurn) > 0) return maxBurn;   // 推进剂耗尽也飞不回来，如实交给着陆判失败
+
+  let lo = 0;
+  let hi = maxBurn;
+  for (let i = 0; i < 14; i++) {
+    const mid = (lo + hi) / 2;
+    if (missFor(mid) > 0) lo = mid;
+    else hi = mid;
+  }
+  return (lo + hi) / 2;
+}
+
+/** 反推最多能用多少推进剂：留一半给再入与着陆。 */
+function boostbackBudget(body: BodyState, stage: Stage): number {
+  const usable = body.propellant * 0.55;
+  const mdot = thrustAt(stage, altitudeOf(body.pos), false) / (stage.ispVac * G0);
+  return mdot > 0 ? usable / mdot : 0;
+}
+
+/** 正式下降：记录轨迹与事件，返回着陆战报。 */
+function solveDescent(
+  input: DescentInput, g: GuidanceConfig, track: Track, events: MissionEvent[],
+): LandingReport {
+  const r = runDescent(input, g, { lateral: 'full', track, events });
+  if (r.timedOut) return failedLanding('下降段超时，未能抵达地面');
+  return finishLanding(r.body, r.t, input.padEcef, g, input.omega, events, input.label, track);
+}
+
+/** 触地判定：落点距离与着地速度两项同时达标才算成功。 */
+function finishLanding(
+  body: BodyState, t: number, padEcef: Vec3,
+  g: GuidanceConfig, omega: number,
+  events: MissionEvent[], label: string, track: Track,
+): LandingReport {
+  const padAt = ecefToEci(padEcef, t, omega);
+  const { up } = enuFrame(body.pos);
+  const miss = norm(rejectFrom(sub(body.pos, padAt), up));
+  const speed = norm(sub(body.vel, carriedVelocity(padAt, omega)));
+
+  const onPad = miss <= g.padRadius;
+  const soft = speed <= g.touchdownSpeed;
+  const success = onPad && soft;
+
+  const reason = success
+    ? '精确软着陆'
+    : !onPad && !soft
+      ? `偏离着陆场 ${(miss / 1000).toFixed(2)} km，且以 ${speed.toFixed(0)} m/s 撞击地面`
+      : !onPad
+        ? `软着陆但偏离着陆场 ${(miss / 1000).toFixed(2)} km`
+        : `落在场内但着地速度 ${speed.toFixed(1)} m/s 超出着陆腿承受上限`;
+
+  events.push({
+    t, key: `${label}-touchdown`,
+    label: `${label} ${success ? '着陆成功' : '着陆失败'}`,
+    detail: reason,
+  });
+
+  // 让轨迹最后一帧停在地表，避免回放时穿模到地心
+  if (track.times.length > 0) {
+    const last = track.frames[track.frames.length - 1];
+    last.pos = scale(normalize(last.pos), EARTH_RADIUS);
+    last.vel = [0, 0, 0];
+    last.throttle = 0;
+  }
+
+  return {
+    attempted: true, success,
+    missDistance: miss,
+    touchdownSpeed: speed,
+    propellantLeft: body.propellant,
+    reason,
+  };
+}
+
+function solveStage2Recovery(
+  vehicle: Vehicle, t0: number, start: BodyState, omega: number,
+  track: Track, events: MissionEvent[],
+): { report: LandingReport; padEcef: Vec3 } {
+  const stage = vehicle.stage2;
+  const coastForces = recoveryForces(stage, omega, false);
+
+  // 在轨滑行拉开与荷载的距离
+  let r = propagate(start, t0, {
+    forces: coastForces,
+    control: () => COAST,
+    stop: (_b, t) => (t >= t0 + DEPLOY_TO_DEORBIT ? 'done' : null),
+    maxDuration: DEPLOY_TO_DEORBIT,
+    track,
+  });
+
+  // 离轨点火：把近地点压到 −80 km，确保捕获再入
+  const deorbitStart = r.t;
+  r = propagate(r.body, r.t, {
+    forces: coastForces,
+    control: (b) => ({ throttle: 1, dir: deorbitDirection(b.pos, b.vel) }),
+    stop: (b) => {
+      if (b.propellant <= 0) return 'dry';
+      if (orbitElements(b.pos, b.vel).periapsisAlt <= -80_000) return 'done';
+      return null;
+    },
+    maxDuration: 500,
+    track,
+  });
+  events.push({
+    t: deorbitStart, key: 's2-deorbit', label: '二级离轨点火',
+    detail: '逆行制动，压低近地点进入大气',
+  });
+
+  if (r.reason === 'dry') {
+    return {
+      report: failedLanding('推进剂不足以完成离轨点火'),
+      padEcef: surfaceEcef(start.pos, t0, omega),
+    };
+  }
+
+  const base: DescentInput = {
+    start: r.body, t0: r.t, stage, padEcef: surfaceEcef(r.body.pos, r.t, omega),
+    boostbackDuration: 0, omega, label: '二级',
+  };
+  base.padEcef = naturalLandingSite(base, vehicle.guidance);
+  return { report: solveDescent(base, vehicle.guidance, track, events), padEcef: base.padEcef };
+}
+
+// ── 顶层求解 ───────────────────────────────────────────────────────────────
+
+export function solveMission(vehicle: Vehicle): MissionSolution {
+  const startedAt = performance.now();
+  const g = vehicle.guidance;
+  const omega = omegaFor(g.earthRotation);
+
+  const stack = emptyTrack();
+  const upper = emptyTrack();
+  const booster = emptyTrack();
+  const payload = emptyTrack();
+  const events: MissionEvent[] = [];
+
+  const launchSiteEcef = ecefFromLatLon(g.launchLatitude, 0);
+  const ascent = solveAscent(vehicle, omega, stack, upper, payload, events);
+
+  // —— 一级回收 ——
+  let padS1Ecef = launchSiteEcef;
+  let stage1Report = noLanding('未进入回收航段');
+
+  if (ascent.separation) {
+    const sep = ascent.separation;
+    const base: DescentInput = {
+      start: sep.body, t0: sep.t, stage: vehicle.stage1,
+      padEcef: launchSiteEcef, boostbackDuration: 0, omega, label: '一级',
+    };
+
+    if (isRTLS(g)) {
+      // 返回发射场：着陆区设在发射工位旁 500 m，反推时长用打靶法反解
+      const { east } = enuFrame(launchSiteEcef);
+      padS1Ecef = surfaceEcef(lincomb(launchSiteEcef, 1, east, 500), 0, 0);
+      base.padEcef = padS1Ecef;
+      base.boostbackDuration = solveBoostbackDuration(
+        base, g, boostbackBudget(sep.body, vehicle.stage1),
+      );
+    } else {
+      // 海上平台：先算出箭体自然会停在哪里，再把驳船开过去
+      padS1Ecef = naturalLandingSite(base, g);
+      base.padEcef = padS1Ecef;
+    }
+
+    stage1Report = solveDescent(base, g, booster, events);
+  }
+
+  // —— 二级回收（可选）与荷载在轨滑行 ——
+  let padS2Ecef: Vec3 | null = null;
+  let stage2Report = noLanding(g.stage2Recovery ? '未能入轨，回收取消' : '本构型不回收二级');
+
+  if (ascent.deploy) {
+    const deploy = ascent.deploy;
+    if (g.stage2Recovery && ascent.orbitAchieved) {
+      const result = solveStage2Recovery(vehicle, deploy.t, deploy.body, omega, upper, events);
+      stage2Report = result.report;
+      padS2Ecef = result.padEcef;
+    } else {
+      // 不回收：让二级在轨滑行，保证时间轴上仍能看到它
+      propagate(deploy.body, deploy.t, {
+        forces: recoveryForces(vehicle.stage2, omega, false),
+        control: () => COAST,
+        stop: (b) => (altitudeOf(b.pos) <= 0 ? 'ground' : null),
+        maxDuration: 2500,
+        track: upper,
+      });
+    }
+    propagate(deploy.payload, deploy.t, {
+      forces: inertForces(omega),
+      control: () => COAST,
+      stop: (b) => (altitudeOf(b.pos) <= 0 ? 'ground' : null),
+      maxDuration: Math.max(2500, lastTime(upper) - deploy.t + 200),
+      track: payload,
+    });
+  }
+
+  const duration = Math.max(lastTime(stack), lastTime(upper), lastTime(booster), lastTime(payload));
+  // 最大动压与峰值过载只统计上升段：回收段再入时动压同样很高，
+  // 但那是另一回事，混在一起会让 Max-Q 这个上升段专有指标失去意义。
+  const peak = peakTelemetry([stack, upper], ascent.deploy?.t ?? ascent.endTime);
+
+  if (peak.maxQ > 0) {
+    events.push({
+      t: peak.maxQTime, key: 'maxq', label: '最大动压 Max-Q',
+      detail: `${(peak.maxQ / 1000).toFixed(1)} kPa @ ${(peak.maxQAlt / 1000).toFixed(1)} km`,
+    });
+  }
+  events.sort((a, b) => a.t - b.t);
+
+  const report: MissionReport = {
+    orbitAchieved: ascent.orbitAchieved,
+    orbit: ascent.orbit,
+    targetOrbitAlt: g.targetOrbitAlt,
+    payloadDelivered: ascent.deploy !== null && ascent.orbitAchieved,
+    maxQ: peak.maxQ,
+    maxQTime: peak.maxQTime,
+    maxQAlt: peak.maxQAlt,
+    maxAccelG: peak.maxAccelG,
+    mecoTime: ascent.meco.t,
+    mecoAlt: ascent.meco.alt,
+    mecoSpeed: ascent.meco.speed,
+    stage1: stage1Report,
+    stage2: stage2Report,
+    duration,
+    solveMs: performance.now() - startedAt,
+  };
+
+  return {
+    vehicle, omega, stack, upper, booster, payload, events, report,
+    launchSiteEcef, padS1Ecef, padS2Ecef, duration,
+  };
+}
+
+const lastTime = (t: Track): number => (t.times.length ? t.times[t.times.length - 1] : 0);
+
+function peakTelemetry(tracks: Track[], until: number) {
+  let maxQ = 0;
+  let maxQTime = 0;
+  let maxQAlt = 0;
+  let maxAccelG = 0;
+  for (const track of tracks) {
+    for (let i = 0; i < track.frames.length; i++) {
+      if (track.times[i] > until) break;
+      const f = track.frames[i];
+      if (f.q > maxQ) {
+        maxQ = f.q;
+        maxQTime = track.times[i];
+        maxQAlt = f.alt;
+      }
+      if (f.accelG > maxAccelG) maxAccelG = f.accelG;
+    }
+  }
+  return { maxQ, maxQTime, maxQAlt, maxAccelG };
+}
+
+/** 目标轨道的圆轨道速度，供 UI 展示对比。 */
+export const targetCircularVelocity = (v: Vehicle): number =>
+  circularVelocity(v.guidance.targetOrbitAlt);

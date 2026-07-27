@@ -1,0 +1,269 @@
+/**
+ * 制导律。
+ *
+ * 相对原 Python 版的三处根本性重写：
+ *
+ *  1. **上升**：原版把"距垂直 25°"当作 MECO 姿态，火箭到关机时几乎还竖着，
+ *     水平速度严重不足；二级又只会抬头不会低头（俯仰角被 clip 到非负），
+ *     结果一路烧到燃料耗尽、速度冲到 9.4 km/s 却仍不在圆轨道上。
+ *     这里改为标准重力转弯剖面 + 远地点闭环定标关机 + 远地点圆化点火。
+ *
+ *  2. **着陆**：原版把"横向加速度矢量"与"垂直减速量"直接相加再归一化当作推力方向，
+ *     远离目标时横向项量级压过垂直项十倍，箭体几乎横推、根本不减垂直速度 ——
+ *     这就是它以 871 m/s 撞地的直接原因。
+ *     这里改为标准悬停杀速律：能量法给出下降速度剖面，横向用临界阻尼 PD，
+ *     再把合成推力矢量的倾角硬钳制在铅垂线附近。
+ *
+ *  3. 所有几何都在着陆场的局部 ENU 系里算，且相对速度扣掉着陆场随地球转动的牵连速度。
+ */
+
+import { altitudeOf, carriedVelocity, enuFrame, orbitElements } from './geo';
+import { clampThrottle, gravityAccel, type BodyState, type Control } from './dynamics';
+import {
+  clampTilt, dot, lincomb, norm, normalize, rejectFrom, scale, sub, type Vec3,
+} from './vec3';
+import { thrustAt, type GuidanceConfig, type Stage } from './vehicle';
+
+// ── 上升段 ─────────────────────────────────────────────────────────────────
+
+/**
+ * 一级重力转弯的推力方向。
+ *
+ * 俯仰角（相对铅垂线）随高度按幂律从 0° 平滑张开到 90°：
+ *   θ(h) = 90° · frac^exponent,  frac = (h − h_start)/(h_end − h_start)
+ * 指数小于 1 表示"先快后慢"地压低弹道 —— 早期多换水平速度以削减重力损失。
+ */
+export function ascentDirection(pos: Vec3, vel: Vec3, g: GuidanceConfig): Vec3 {
+  const { east, up } = enuFrame(pos);
+  const alt = altitudeOf(pos);
+
+  if (alt < g.verticalRiseAlt) return up;
+
+  // 已经有可观水平速度时沿当前航向继续转弯，保证轨道面自洽；起步阶段用正东。
+  const horizVel = rejectFrom(vel, up);
+  const downrange = norm(horizVel) > 50 ? normalize(horizVel) : east;
+
+  const start = Math.max(g.turnStartAlt, g.verticalRiseAlt);
+  const span = Math.max(1, g.turnEndAlt - start);
+  const frac = Math.max(0, Math.min(1, (alt - start) / span));
+  const theta = (Math.PI / 2) * Math.pow(frac, g.turnExponent);
+
+  return normalize(lincomb(up, Math.cos(theta), downrange, Math.sin(theta)));
+}
+
+/** 当前航迹倾角（速度矢量与当地水平面的夹角）[rad]。 */
+export function flightPathAngle(pos: Vec3, vel: Vec3): number {
+  const speed = norm(vel);
+  if (speed < 1e-6) return Math.PI / 2;
+  return Math.asin(Math.max(-1, Math.min(1, dot(vel, enuFrame(pos).up) / speed)));
+}
+
+/** 二级最大抬头角 [rad] —— 再高就是在跟重力硬顶，得不偿失。 */
+const MAX_ASCENT_PITCH = 0.45;
+/** 低于这个高度必须强制爬升，否则会掉回稠密大气 [m] */
+const ATMOSPHERE_GUARD_ALT = 100_000;
+
+/**
+ * 二级推力方向：直接对"远地点误差"闭环。
+ *
+ *   俯仰角（相对当地水平面）= 0.45 rad × (目标远地点 − 当前远地点) / 目标远地点
+ *
+ * 远地点差得越远抬头越多，逼近目标时自动压平。因为二级的关机判据本就是
+ * "远地点达标"，直接拿远地点做反馈量，控制目标与关机判据天然一致：
+ * 关机瞬间必然仍在爬升，于是"滑行到远地点 → 远地点圆化"这条经典路径才成立。
+ *
+ * 原版用固定的目标垂直速度做 P 控制且俯仰角被 clip 到非负，
+ * 远地点长期卡在一百多公里，二级只能一路烧到燃料耗尽，
+ * 速度冲到 9.4 km/s 却仍不在任何闭合轨道上。
+ */
+export function stage2AscentDirection(pos: Vec3, vel: Vec3, g: GuidanceConfig): Vec3 {
+  const { east, up } = enuFrame(pos);
+  const horizVel = rejectFrom(vel, up);
+  const downrange = norm(horizVel) > 50 ? normalize(horizVel) : east;
+
+  const apo = orbitElements(pos, vel).apoapsisAlt;
+  const apoError = Math.max(0, Math.min(1, (g.targetOrbitAlt - apo) / g.targetOrbitAlt));
+  let pitch = MAX_ASCENT_PITCH * apoError;
+
+  // 保底：高度掉到 100 km 以下时无条件抬头，绝不让上面级重新扎进稠密大气
+  const alt = altitudeOf(pos);
+  if (alt < ATMOSPHERE_GUARD_ALT) {
+    const urgency = (ATMOSPHERE_GUARD_ALT - alt) / 40_000;
+    pitch = Math.max(pitch, Math.min(MAX_ASCENT_PITCH, urgency * MAX_ASCENT_PITCH));
+  }
+
+  return normalize(lincomb(downrange, Math.cos(pitch), up, Math.sin(pitch)));
+}
+
+/** 圆化点火方向：纯水平顺行 —— 在远地点抬高近地点的最优方向。 */
+export function circularizeDirection(pos: Vec3, vel: Vec3): Vec3 {
+  const { up, east } = enuFrame(pos);
+  const horiz = rejectFrom(vel, up);
+  return norm(horiz) > 1 ? normalize(horiz) : east;
+}
+
+/** 离轨点火方向：纯水平逆行，把近地点压到大气层内。 */
+export const deorbitDirection = (pos: Vec3, vel: Vec3): Vec3 =>
+  scale(circularizeDirection(pos, vel), -1);
+
+// ── 回收段 ─────────────────────────────────────────────────────────────────
+
+/** 相对大气/着陆场的逆行方向 —— 再入与反推段箭体尾部朝前。 */
+export function retrogradeDirection(pos: Vec3, vel: Vec3, omega: number): Vec3 {
+  const rel = omega === 0 ? vel : sub(vel, carriedVelocity(pos, omega));
+  const n = norm(rel);
+  return n > 1e-6 ? scale(rel, -1 / n) : enuFrame(pos).up;
+}
+
+/** 拉平高度：以下切换为悬停下降，不再执行制动剖面。 */
+const FLARE_ALT = 20;
+/** 剖面在拉平高度处的设计速度 [m/s] */
+const FLARE_ENTRY_SPEED = 5;
+/** 拉平段的目标下降率 [m/s] */
+const TOUCHDOWN_RATE = 2.5;
+/** 垂直速度环增益 [1/s] */
+const VERTICAL_GAIN = 1.2;
+/**
+ * 制动段的标称油门。速度剖面按 BRAKING_THROTTLE × 最大推力规划，
+ * 于是跟踪剖面时油门就稳定在这个值，留下约 10% 余量给横向修正与扰动。
+ */
+const BRAKING_THROTTLE = 0.9;
+/** 低于这个高度，垂直下降率要为横向修正让路 [m] */
+const LATERAL_PRIORITY_ALT = 4000;
+/** 为对准着陆场最多愿意"多花"的时间 [s] */
+const MAX_HOVER_WAIT = 18;
+
+export interface LandingTelemetry {
+  /** 相对着陆场中心的水平偏差 [m] */
+  lateralError: number;
+  /** 相对着陆场的下降率 [m/s]，负为下降 */
+  verticalSpeed: number;
+  /** 相对着陆场的水平速度 [m/s] */
+  lateralSpeed: number;
+  /** 当前推力可提供的最大加速度 [m/s²] */
+  maxAccel: number;
+}
+
+/** 着陆段几何解算：把状态投影到着陆场的局部 ENU 系。 */
+export function landingTelemetry(
+  body: BodyState,
+  padPos: Vec3,
+  stage: Stage,
+  omega: number,
+): LandingTelemetry {
+  const { up } = enuFrame(body.pos);
+  const rel = sub(body.pos, padPos);
+  const relVel = sub(body.vel, carriedVelocity(padPos, omega));
+  return {
+    lateralError: norm(rejectFrom(rel, up)),
+    verticalSpeed: dot(relVel, up),
+    lateralSpeed: norm(rejectFrom(relVel, up)),
+    maxAccel: body.mass > 0 ? thrustAt(stage, altitudeOf(body.pos), true) / body.mass : 0,
+  };
+}
+
+/**
+ * 着陆制导（悬停杀速）。
+ *
+ * 垂直通道用能量法给出允许的下降速度剖面 v(h) = −√(2·a_net·h) − v_flare：
+ * 落得比剖面快就点火，比剖面慢就关机 —— 点火时机由剖面自动决定，无需另设"着陆点火高度"。
+ * 横向通道是临界阻尼 PD，时间常数随剩余时间缩放。
+ * 最后把合成推力矢量的倾角钳制在 maxLandingTilt 内，保证垂直减速权限永远优先。
+ */
+/**
+ * 横向制导模式。
+ *  · full     —— 完整 ZEM/ZEV，位置与速度都收敛到着陆场
+ *  · velocity —— 只消除水平速度，不追位置。箭体"自然停在哪里"就是哪里，
+ *                用它算出的落点正是海上平台该停的位置
+ */
+export type LateralMode = 'full' | 'velocity';
+
+export function landingControl(
+  body: BodyState,
+  padPos: Vec3,
+  stage: Stage,
+  g: GuidanceConfig,
+  omega: number,
+  mode: LateralMode = 'full',
+): Control {
+  const { up } = enuFrame(body.pos);
+  const alt = altitudeOf(body.pos);
+  const maxAccel = body.mass > 0 ? thrustAt(stage, alt, true) / body.mass : 0;
+  if (maxAccel <= 0 || body.propellant <= 0) return { throttle: 0, dir: up };
+
+  const gLocal = norm(gravityAccel(body.pos));
+  const relVel = sub(body.vel, carriedVelocity(padPos, omega));
+  const toPad = rejectFrom(sub(padPos, body.pos), up);
+  const lateralVel = rejectFrom(relVel, up);
+  const vUp = dot(relVel, up);
+
+  // —— 垂直通道：能量法速度剖面 + 前馈 ——
+  // 关键：命令加速度里必须含剖面本身要求的制动量 aNet（前馈）。
+  // 只有反馈项 K·(v_profile − v) 时，一旦贴上剖面误差归零、命令退化为悬停，
+  // 箭体就以恒定速度一路砸下去 —— 这正是原版"点火了却停不住"的数学根源。
+  const aNet = Math.max(0.5, maxAccel * BRAKING_THROTTLE - gLocal);
+  const hEff = Math.max(0, alt - FLARE_ALT);
+  const braking = hEff > 0;
+  let vTarget = braking
+    ? -Math.sqrt(FLARE_ENTRY_SPEED * FLARE_ENTRY_SPEED + 2 * aNet * hEff)
+    : -TOUCHDOWN_RATE;
+
+  // 剩余飞行时间 = 自由下降到点火高度 + 制动减速两段之和。
+  // 横向制导必须知道"还剩多久"才能算出脱靶量，这个估计比 h/v 准确得多。
+  const vDown = Math.max(0, -vUp);
+  const ignitionAlt = (vDown * vDown) / (2 * aNet);
+  const timeToGo = Math.max(
+    1,
+    (vDown > 1 ? Math.max(0, alt - ignitionAlt) / vDown : 0) + vDown / aNet,
+  );
+
+  // —— 垂直与横向的耦合：横向没收敛就不许继续下沉 ——
+  // 两个通道各自算各自的会出现"垂直已经贴地、横向还差几百米"的情形，箭体只能带着
+  // 水平速度砸在场坪外。这里按"把横向修完还需要多久"给下降率设一个上限，
+  // 即真实火箭"悬停等对准"的行为。代价是多烧推进剂，而这个代价会如实出现在战报里。
+  const latCap = maxAccel * Math.sin(g.maxLandingTilt);
+  if (braking && alt < LATERAL_PRIORITY_ALT && latCap > 0.1) {
+    const settle = norm(lateralVel) / latCap + 2 * Math.sqrt(norm(toPad) / latCap);
+    // 上限 MAX_HOVER_WAIT：悬停每秒都要付出 1 g 的推进剂代价，
+    // 无限等下去会把推进剂全烧在半空中，最后反而是自由落体触地。
+    vTarget = Math.max(vTarget, -alt / Math.max(2, Math.min(MAX_HOVER_WAIT, settle)));
+  }
+
+  const aVert = gLocal + (braking ? aNet : 0) + VERTICAL_GAIN * (vTarget - vUp);
+  if (aVert <= 0) return { throttle: 0, dir: up };
+
+  // —— 横向通道：零脱靶量（ZEM/ZEV）制导 a = 6·e/t² − 4·v/t ——
+  // 这条律同时把水平位置和水平速度收敛到零，而且天然理解"我离着陆场还有
+  // 五十公里，但我正以 1.2 km/s 朝它飞去" —— 此时它命令的是减速而不是加速。
+  // 换成看当前位置偏差的 PD 就会在下降初期猛推，反而把弹道打歪。
+  const aLatRaw = mode === 'full'
+    ? lincomb(toPad, 6 / (timeToGo * timeToGo), lateralVel, -4 / timeToGo)
+    : scale(lateralVel, -4 / timeToGo);
+  const latMag = norm(aLatRaw);
+  const aLat = latMag > latCap ? scale(aLatRaw, latCap / latMag) : aLatRaw;
+
+  // —— 合成并钳制倾角 ——
+  const dir = clampTilt(lincomb(up, aVert, aLat, 1), up, g.maxLandingTilt);
+  // 倾斜后垂直分量被削弱，按余弦补偿油门，保证垂直减速量不打折
+  const required = aVert / Math.max(0.25, dot(dir, up));
+  return { throttle: clampThrottle(stage, required / maxAccel), dir };
+}
+
+/**
+ * 再入减速点火的油门。
+ *
+ * 高速穿越稠密大气会烧毁箭体，也会让后续着陆点火来不及减速。
+ * 速度高于阈值就沿逆行方向点火放血，低于阈值即关机把推进剂留给着陆。
+ */
+export function reentryBurnThrottle(
+  speedRel: number,
+  altitude: number,
+  stage: Stage,
+): number {
+  const TRIGGER_SPEED = 1900;
+  const RELEASE_SPEED = 1250;
+  if (altitude > 70_000 || altitude < 40_000) return 0;
+  if (speedRel < RELEASE_SPEED) return 0;
+  const excess = (speedRel - RELEASE_SPEED) / (TRIGGER_SPEED - RELEASE_SPEED);
+  return clampThrottle(stage, Math.min(0.9, Math.max(0, excess) * 0.9));
+}

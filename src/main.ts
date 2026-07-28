@@ -152,9 +152,10 @@ byId('share-btn').addEventListener('click', async () => {
 
 // ── 相机 ────────────────────────────────────────────────────────────────
 
-/** 三个视角就够了。每个都是一条完整的故事线，不需要再多。 */
+/** 四个视角。每个都是一条完整的故事线，不需要再多。 */
 const CAMERAS: Array<[CameraTarget, string]> = [
   ['booster', '一级'],
+  ['upper', '二级'],
   ['payload', '荷载'],
   ['globe', '全局'],
 ];
@@ -266,6 +267,19 @@ function toast(message: string) {
 
 // 首屏那句"N 项可调参数"直接数注册表，加参数时不会忘记改文案
 byId('param-count').textContent = String(PARAM_SPECS.length);
+
+// ── 滚动进度 ────────────────────────────────────────────────────────────
+// 写进一个 CSS 变量，由样式表决定它长什么样 —— JS 只负责"滚到哪儿了"。
+// 浏览器本来就把 scroll 事件压到每帧至多一次，再套一层 rAF 只会让它在
+// 标签页不合成时彻底不更新，得不偿失；写一个自定义属性本身也极廉价。
+function syncScroll() {
+  const max = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+  const p = Math.min(1, Math.max(0, window.scrollY / max));
+  document.documentElement.style.setProperty('--scroll', p.toFixed(4));
+}
+window.addEventListener('scroll', syncScroll, { passive: true });
+window.addEventListener('resize', syncScroll);
+syncScroll();
 
 refreshAll();
 requestAnimationFrame(frame);

@@ -4,28 +4,37 @@
  * 这是「先解算后回放」最直接的红利 —— 整条弹道已经在内存里，
  * 拖到任意时刻都是 O(log n) 的二分查找，倒带和快进一样便宜。
  *
- * 外观仿照火箭发射直播：中间一道弧形进度条串起全部节点，
- * 两端各一个圆环表示一二级的工作状态 —— 环的充实程度是剩余推进剂，
- * 环心那团光是当前推力。一眼就能看出"谁在烧、还剩多少"。
+ * 布局仿照火箭发射直播：左下角是一级、右下角是二级，各画一圈发动机 ——
+ * 每台一个小圆，亮度就是它此刻的推力；圆盘下面一条剩余推进剂。
+ * 中间一道向下弯的弧串起全部节点。
+ *
+ * 配色一律走冷灰：大块的橙与蓝会压过画面本身，也不够严肃。
+ * 状态靠**亮度**区分，不靠色相。
  */
 
 import {
   currentEvent, sampleActive,
   type MissionEvent, type MissionSolution, type Track,
 } from '../sim/mission';
+import { thrustAt, type Stage } from '../sim/vehicle';
 import { byId, el, missionTime } from './format';
 
-/** 0 表示「自动」：按距下一个事件的远近动态变速。 */
+/** 0 表示「自动」：按距最近事件的远近动态变速。 */
 const SPEEDS = [0, 1, 5, 20, 100];
 const SPEED_LABELS = ['自动', '1×', '5×', '20×', '100×'];
-/** 自动变速时，希望"下一个事件"在多少秒挂钟时间后到来 */
+/** 自动变速时，希望事件在多少秒挂钟时间前后到来 */
 const AUTO_LEAD_SECONDS = 9;
 const AUTO_MAX = 260;
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
-/** 弧线在 viewBox 里的横向起止与两端圆环的圆心，改这几个数就能重新排版 */
-const ARC = { x0: 168, x1: 832, y: 30, sag: 62 };
-const GAUGE = { r: 30, ring: 5, left: 84, right: 916, cy: 52 };
+/** 弧线在 viewBox 里的横向起止与下垂量 */
+const ARC = { x0: 26, x1: 974, y: 26, sag: 54 };
+/**
+ * 每个「事件之间的区段」至少占弧长的这个比例。
+ * 纯按时间比例排布的话，起飞到着陆的十来个节点会全挤在最左边几个像素里，
+ * 而后面几十分钟的在轨滑行独占九成弧长 —— 恰好把最值得看的部分压没了。
+ */
+const MIN_SEGMENT_SHARE = 0.045;
 
 const svgEl = <K extends keyof SVGElementTagNameMap>(
   tag: K, attrs: Record<string, string | number> = {},
@@ -44,42 +53,58 @@ export interface Timeline {
   onSeek(cb: (t: number) => void): void;
 }
 
-/** 一个级的圆环仪表：外环=剩余推进剂，内芯=当前推力。 */
-function makeGauge(cx: number, label: string, color: string) {
-  const g = svgEl('g');
-  const circumference = 2 * Math.PI * GAUGE.r;
-  g.append(
-    svgEl('circle', {
-      cx, cy: GAUGE.cy, r: GAUGE.r, fill: 'none',
-      stroke: 'rgba(255,255,255,0.13)', 'stroke-width': GAUGE.ring,
-    }),
-  );
-  // 从正上方开始顺时针填充 —— 和油表、燃料表的读法一致
-  const arc = svgEl('circle', {
-    cx, cy: GAUGE.cy, r: GAUGE.r, fill: 'none',
-    stroke: color, 'stroke-width': GAUGE.ring, 'stroke-linecap': 'round',
-    'stroke-dasharray': `${circumference} ${circumference}`,
-    transform: `rotate(-90 ${cx} ${GAUGE.cy})`,
-  });
-  const core = svgEl('circle', { cx, cy: GAUGE.cy, r: 0, fill: color, opacity: 0.9 });
-  const value = svgEl('text', {
-    x: cx, y: GAUGE.cy + 4, 'text-anchor': 'middle', class: 'tl-gauge-value',
-  });
-  const name = svgEl('text', {
-    x: cx, y: GAUGE.cy + GAUGE.r + 20, 'text-anchor': 'middle', class: 'tl-gauge-name',
-  });
-  name.textContent = label;
-  g.append(arc, core, value, name);
+/**
+ * 一个级的状态盘：一圈发动机 + 一条剩余推进剂。
+ * 发动机按真实台数排布（中央一台 + 外圈其余），每台的亮度就是它此刻的推力。
+ */
+function makeStagePanel(label: string, side: 'left' | 'right') {
+  const box = el('div', `tl-stage tl-stage-${side}`);
+  const svg = svgEl('svg', { viewBox: '0 0 100 100', class: 'tl-engines' });
+  const hull = svgEl('circle', { cx: 50, cy: 50, r: 44, class: 'tl-hull' });
+  svg.append(hull);
+  const engines: SVGCircleElement[] = [];
+  box.append(svg);
+
+  const meter = el('div', 'tl-meter');
+  const fill = el('i');
+  meter.append(fill);
+  const cap = el('div', 'tl-stage-cap');
+  const name = el('span', undefined, label);
+  const pct = el('b', undefined, '—');
+  cap.append(name, pct);
+  box.append(meter, cap);
 
   return {
-    node: g,
-    /** frac：剩余推进剂比例；thr：当前油门 0..1 */
-    set(frac: number, thr: number) {
+    node: box,
+    /** 按台数重建发动机圆点。台数是参数，可能每次发射都不一样。 */
+    build(n: number) {
+      for (const e of engines) e.remove();
+      engines.length = 0;
+      const ring = Math.max(1, n - 1);
+      // 台数多时圆点要小一些，才不会挤在一起
+      const r = n <= 1 ? 15 : Math.min(11, 62 / Math.sqrt(ring) / 2);
+      for (let i = 0; i < n; i++) {
+        let cx = 50;
+        let cy = 50;
+        if (!(i === 0 && n > 1)) {
+          const a = (2 * Math.PI * (i - (n > 1 ? 1 : 0))) / ring - Math.PI / 2;
+          cx = 50 + Math.cos(a) * 27;
+          cy = 50 + Math.sin(a) * 27;
+        }
+        const dot = svgEl('circle', { cx, cy, r, class: 'tl-engine' });
+        svg.append(dot);
+        engines.push(dot);
+      }
+    },
+    /** lit：正在工作的台数（可含小数）；thr：油门 0..1；frac：剩余推进剂比例 */
+    set(lit: number, thr: number, frac: number) {
+      engines.forEach((dot, i) => {
+        const on = Math.max(0, Math.min(1, lit - i));
+        dot.setAttribute('opacity', String(0.14 + on * thr * 0.86));
+      });
       const f = Math.max(0, Math.min(1, frac));
-      arc.setAttribute('stroke-dashoffset', String(circumference * (1 - f)));
-      arc.setAttribute('opacity', thr > 0.01 ? '1' : '0.42');
-      core.setAttribute('r', String((GAUGE.r - GAUGE.ring * 1.6) * Math.min(1, thr)));
-      value.textContent = `${Math.round(f * 100)}%`;
+      fill.style.width = `${f * 100}%`;
+      pct.textContent = `${Math.round(f * 100)}%`;
     },
   };
 }
@@ -87,24 +112,26 @@ function makeGauge(cx: number, label: string, color: string) {
 export function createTimeline(): Timeline {
   const root = byId('timeline');
 
+  const row = el('div', 'tl-row');
+  const panelS1 = makeStagePanel('一级', 'left');
+  const panelS2 = makeStagePanel('二级', 'right');
+
   // —— 弧形进度条 ——
   const svg = svgEl('svg', {
-    class: 'tl-svg', viewBox: '0 0 1000 108', preserveAspectRatio: 'none',
+    class: 'tl-svg', viewBox: '0 0 1000 96', preserveAspectRatio: 'none',
     role: 'slider', 'aria-label': '任务时间轴', 'aria-valuemin': '0', tabindex: '0',
   });
   const d = `M ${ARC.x0} ${ARC.y} Q 500 ${ARC.y + ARC.sag} ${ARC.x1} ${ARC.y}`;
-  svg.append(svgEl('path', { d, class: 'tl-arc-bg', 'pathLength': 1 }));
-  const arcFill = svgEl('path', { d, class: 'tl-arc-fill', 'pathLength': 1 });
+  svg.append(svgEl('path', { d, class: 'tl-arc-bg' }));
+  const arcFill = svgEl('path', { d, class: 'tl-arc-fill', pathLength: 1 });
   arcFill.setAttribute('stroke-dasharray', '0 1');
   const arcPath = svgEl('path', { d, fill: 'none', stroke: 'none' });
   const markerLayer = svgEl('g');
-  const head = svgEl('circle', { r: 7, class: 'tl-arc-head', cx: ARC.x0, cy: ARC.y });
+  const head = svgEl('circle', { r: 6, class: 'tl-arc-head', cx: ARC.x0, cy: ARC.y });
   svg.append(arcFill, arcPath, markerLayer, head);
 
-  const gaugeS1 = makeGauge(GAUGE.left, '一级', '#ff7a2f');
-  const gaugeS2 = makeGauge(GAUGE.right, '二级', '#58cdf0');
-  svg.append(gaugeS1.node, gaugeS2.node);
-  root.appendChild(svg);
+  row.append(panelS1.node, svg, panelS2.node);
+  root.append(row);
 
   // —— 控制条 ——
   const bar = el('div', 'tl-bar');
@@ -121,7 +148,7 @@ export function createTimeline(): Timeline {
     const b = el('button', s === 0 ? 'is-on' : '', SPEED_LABELS[i]);
     b.type = 'button';
     b.title = s === 0
-      ? '关键节点按实时播放，中间的长时间滑行自动加速'
+      ? '关键节点按接近实时播放，中间的长时间滑行自动加速'
       : `${SPEED_LABELS[i]} 倍速`;
     b.addEventListener('click', () => setSpeed(s));
     speedBox.appendChild(b);
@@ -137,6 +164,8 @@ export function createTimeline(): Timeline {
   let seekCb: (t: number) => void = () => {};
   let arcLength = 1;
   const markers: SVGElement[] = [];
+  /** 时间轴的分段：每段的起止时刻与它在弧上占的起止比例 */
+  let segments: Array<{ t0: number; t1: number; f0: number; f1: number }> = [];
 
   function setSpeed(s: number) {
     speed = s;
@@ -144,18 +173,65 @@ export function createTimeline(): Timeline {
   }
 
   /**
-   * 自动变速：让"下一个事件"始终大约在十秒挂钟时间之后到来。
-   * 于是点火、分离、着陆这些密集节点按接近实时播放，
-   * 而滑行到远地点那种几十分钟的空档会被自动压缩过去。
+   * 建立"任务时刻 ↔ 弧上位置"的分段线性映射。
+   * 每段先分到一份保底份额，剩下的再按时长比例分配 ——
+   * 于是起飞到着陆那十来个密集节点能摊开，而在轨滑行不会独吞整条弧。
+   */
+  function buildSegments() {
+    const bounds = [0, ...events.map((e) => e.t).filter((t) => t > 0 && t < duration), duration];
+    const n = bounds.length - 1;
+    const share = Math.min(MIN_SEGMENT_SHARE, 0.8 / n);
+    const spans = [];
+    for (let i = 0; i < n; i++) spans.push(Math.max(0, bounds[i + 1] - bounds[i]));
+    const total = spans.reduce((a, b) => a + b, 0) || 1;
+    segments = [];
+    let f = 0;
+    for (let i = 0; i < n; i++) {
+      const w = share + (1 - share * n) * (spans[i] / total);
+      segments.push({ t0: bounds[i], t1: bounds[i + 1], f0: f, f1: f + w });
+      f += w;
+    }
+  }
+
+  const timeToFrac = (t: number): number => {
+    for (const s of segments) {
+      if (t <= s.t1 || s === segments[segments.length - 1]) {
+        const k = s.t1 > s.t0 ? (Math.min(t, s.t1) - s.t0) / (s.t1 - s.t0) : 0;
+        return Math.max(0, Math.min(1, s.f0 + k * (s.f1 - s.f0)));
+      }
+    }
+    return 0;
+  };
+
+  const fracToTime = (f: number): number => {
+    for (const s of segments) {
+      if (f <= s.f1 || s === segments[segments.length - 1]) {
+        const k = s.f1 > s.f0 ? (Math.min(f, s.f1) - s.f0) / (s.f1 - s.f0) : 0;
+        return s.t0 + k * (s.t1 - s.t0);
+      }
+    }
+    return 0;
+  };
+
+  /**
+   * 自动变速：事件**前后**都放慢到接近实时，中间的空档才加速。
+   *
+   * 只看"离下一个事件还有多远"是不够的 —— 起飞之后到最大动压有一分多钟，
+   * 于是 T+0 那一瞬间就直接按 7 倍速播放，火箭像被弹射出去，
+   * 和任何一次真实发射直播都不像。同时看"距上一个事件过去了多久"，
+   * 速度就会在每个节点前后各有一段平缓的收放。
    */
   function effectiveSpeed(): number {
     if (speed > 0) return speed;
     let next = duration;
+    let prev = 0;
     for (const ev of events) {
-      if (ev.t > time + 0.5) { next = ev.t; break; }
+      if (ev.t <= time + 0.5) prev = ev.t;
+      else { next = ev.t; break; }
     }
-    const gap = Math.max(0, next - time);
-    return Math.max(1, Math.min(AUTO_MAX, gap / AUTO_LEAD_SECONDS));
+    const ahead = Math.max(0, next - time) / AUTO_LEAD_SECONDS;
+    const behind = Math.max(0, time - prev) / AUTO_LEAD_SECONDS;
+    return Math.max(1, Math.min(AUTO_MAX, Math.min(ahead, behind)));
   }
 
   function setPlaying(on: boolean) {
@@ -164,27 +240,35 @@ export function createTimeline(): Timeline {
   }
 
   /**
-   * 取某一级此刻的「剩余推进剂比例 + 油门」。
-   * 一级在分离前藏在全箭轨迹里、分离后才有自己的轨迹；二级在点火前还没有轨迹。
-   * 轨迹结束后保持最后一帧 —— 圆环不该在着陆那一刻突然清零。
+   * 取某一级此刻的「点火台数 + 油门 + 剩余推进剂」。
+   * 一级在分离前藏在全箭轨迹里、分离后才有自己的轨迹；二级点火前还没有轨迹。
+   * 轨迹结束后保持最后一帧 —— 圆盘不该在着陆那一刻突然清零。
    */
-  function stageState(tracks: Track[], total: number, beforeStart: number) {
+  function stageState(tracks: Track[], stage: Stage) {
+    const total = stage.propellantTotal;
+    const from = (f: { propellant: number; throttle: number; thrust: number; alt: number }) => {
+      const perEngine = thrustAt(stage, f.alt, 1);
+      const lit = f.throttle > 0.01 && perEngine > 0
+        ? Math.min(stage.engineCount, f.thrust / (perEngine * f.throttle))
+        : 0;
+      return { lit, thr: f.throttle, frac: total > 0 ? f.propellant / total : 0 };
+    };
     for (const tr of tracks) {
       const f = sampleActive(tr, time);
-      if (f) return { frac: total > 0 ? f.propellant / total : 0, thr: f.throttle };
+      if (f) return from(f);
     }
-    let last: { frac: number; thr: number } | null = null;
+    let last: ReturnType<typeof from> | null = null;
     for (const tr of tracks) {
       const n = tr.times.length;
       if (n > 0 && time >= tr.times[n - 1]) {
-        last = { frac: total > 0 ? tr.frames[n - 1].propellant / total : 0, thr: 0 };
+        last = { ...from(tr.frames[n - 1]), lit: 0, thr: 0 };
       }
     }
-    return last ?? { frac: beforeStart, thr: 0 };
+    return last ?? { lit: 0, thr: 0, frac: 1 };
   }
 
   function render() {
-    const frac = Math.max(0, Math.min(1, time / duration));
+    const frac = timeToFrac(time);
     arcFill.setAttribute('stroke-dasharray', `${frac} 1`);
     const p = arcPath.getPointAtLength(frac * arcLength);
     head.setAttribute('cx', String(p.x));
@@ -206,10 +290,10 @@ export function createTimeline(): Timeline {
     markers.forEach((m, i) => m.classList.toggle('is-near', events[i] === current));
 
     if (sol) {
-      const s1 = stageState([sol.stack, sol.booster], sol.vehicle.stage1.propellantTotal, 1);
-      gaugeS1.set(s1.frac, s1.thr);
-      const s2 = stageState([sol.upper], sol.vehicle.stage2.propellantTotal, 1);
-      gaugeS2.set(s2.frac, s2.thr);
+      const s1 = stageState([sol.stack, sol.booster], sol.vehicle.stage1);
+      panelS1.set(s1.lit, s1.thr, s1.frac);
+      const s2 = stageState([sol.upper], sol.vehicle.stage2);
+      panelS2.set(s2.lit, s2.thr, s2.frac);
     }
   }
 
@@ -226,7 +310,7 @@ export function createTimeline(): Timeline {
   const posToTime = (clientX: number) => {
     const rect = svg.getBoundingClientRect();
     const vx = ((clientX - rect.left) / Math.max(1, rect.width)) * 1000;
-    return ((vx - ARC.x0) / (ARC.x1 - ARC.x0)) * duration;
+    return fracToTime((vx - ARC.x0) / (ARC.x1 - ARC.x0));
   };
   svg.addEventListener('pointerdown', (e) => {
     dragging = true;
@@ -265,12 +349,15 @@ export function createTimeline(): Timeline {
       setSpeed(0);
       setPlaying(true);
       arcLength = arcPath.getTotalLength() || 1;
+      buildSegments();
+      panelS1.build(next.vehicle.stage1.engineCount);
+      panelS2.build(next.vehicle.stage2.engineCount);
 
       markers.length = 0;
       markerLayer.replaceChildren();
       for (const ev of events) {
-        const at = arcPath.getPointAtLength((ev.t / duration) * arcLength);
-        const dot = svgEl('circle', { cx: at.x, cy: at.y, r: 4.5, class: 'tl-ev' });
+        const at = arcPath.getPointAtLength(timeToFrac(ev.t) * arcLength);
+        const dot = svgEl('circle', { cx: at.x, cy: at.y, r: 4, class: 'tl-ev' });
         const tip = svgEl('title');
         tip.textContent = `${missionTime(ev.t)} ${ev.label}`;
         dot.appendChild(tip);

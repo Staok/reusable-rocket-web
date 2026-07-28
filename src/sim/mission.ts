@@ -375,20 +375,30 @@ interface AscentOutcome {
 }
 
 /**
- * 发射台托举：推力不足以克服重量时，火箭被工位托住原地烧燃料。
- * 这比让它"穿过地面往下掉"诚实得多，也让推重比不足的构型有一个直观可见的结果。
- * 返回真正离地时刻的状态；推重比本就大于 1 时立即返回，t=0。
+ * 发射台托举 —— 两件事合在一起：
+ *
+ *  1. **点火到释放之间的那几秒。** 真实火箭不是一点火就走的：发动机先点着，
+ *     推力在两三秒内爬到额定值，箭上计算机确认九台都健康，压紧装置才松开。
+ *     这几秒里推进剂是照烧不误的。少了这一段，画面上火箭会在 T+0 那一帧
+ *     就弹射出去，和任何一次真实发射直播都不像。
+ *  2. **推重比不足时被工位一直托着。** 这比让它"穿过地面往下掉"诚实得多，
+ *     也让推力不够的构型有一个直观可见的结果。
+ *
+ * 返回真正离地时刻的状态。
  */
 function padHold(start: BodyState, stage: Stage, floorPropellant: number) {
   let body = start;
   let t = 0;
-  const thrust = thrustAt(stage, 0);
-  const mdot = thrust / (stage.ispSL * G0);
+  const full = thrustAt(stage, 0);
   const weight = () => body.mass * norm(gravityAccel(body.pos));
-  while (thrust <= weight() && body.propellant > floorPropellant && t < 900) {
-    const burn = Math.min(mdot * 0.25, body.propellant - floorPropellant);
+  const step = 0.05;
+  while ((t < IGNITION_HOLD || full <= weight()) && body.propellant > floorPropellant && t < 900) {
+    // 推力爬升期间流量同比例减少 —— 烧掉的推进剂要对得上实际产生的推力
+    const ramp = Math.min(1, t / IGNITION_HOLD);
+    const mdot = (full * ramp) / (stage.ispSL * G0);
+    const burn = Math.min(mdot * step, body.propellant - floorPropellant);
     body = { ...body, mass: body.mass - burn, propellant: body.propellant - burn };
-    t += 0.25;
+    t += step;
   }
   return { body, t };
 }
@@ -430,16 +440,21 @@ function solveAscent(
 
   // —— 发射台约束 ——
   const hold = padHold(start, v.stage1, mecoAt);
-  if (hold.t > 0) {
-    record(stackTrack, 0, start, { throttle: 1, dir: enuFrame(start.pos).up }, f1);
+  record(stackTrack, 0, start, { throttle: 1, dir: enuFrame(start.pos).up }, f1);
+  events.push({
+    t: 0, key: 'ignition', label: '点火',
+    detail: `${v.stage1.engineCount} 台发动机点着，推力爬升中 —— 压紧装置要等推力确认后才松开`,
+  });
+  // 超出正常点火保持的部分，才是"推力真的不够、被工位一直托着"
+  if (hold.t > IGNITION_HOLD + 0.5) {
     events.push({
-      t: 0, key: 'holddown', label: '推力不足 · 工位托举',
+      t: IGNITION_HOLD, key: 'holddown', label: '推力不足 · 工位托举',
       detail: `起飞推重比仅 ${v.liftoffTWR.toFixed(2)}，需先烧掉 `
         + `${((start.propellant - hold.body.propellant) / 1000).toFixed(0)} t 推进剂才能离地`,
     });
   }
   events.push({
-    t: hold.t, key: 'liftoff', label: '点火 · 起飞',
+    t: hold.t, key: 'liftoff', label: '离塔',
     detail: `推重比 ${(thrustAt(v.stage1, 0) / (hold.body.mass * G0)).toFixed(2)}`,
   });
 
@@ -862,6 +877,11 @@ function naturalLandingSite(input: DescentInput, g: GuidanceConfig): Vec3 {
   return surfaceEcef(r.body.pos, r.t, input.omega);
 }
 
+/**
+ * 点火到松开压紧装置之间的时间 [s]。
+ * 猎鹰 9 在 T−3 s 点火，推力爬升并完成健康检查后才在 T−0 释放。
+ */
+const IGNITION_HOLD = 3;
 /** 着陆点火后爬升超过这个高度即判定为"被自己推上天"，停止积分 [m]。 */
 const RUNAWAY_CLIMB = 3000;
 /** 打靶收敛判据：落点偏差落到场坪半径的这个比例即可收手。 */

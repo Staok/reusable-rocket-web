@@ -24,11 +24,14 @@ import { rotateZ, type Vec3 } from '../sim/vec3';
 import { sampleActive, type BodyFrame, type MissionSolution, type Track } from '../sim/mission';
 import { PAYLOAD_DRAG_AREA, thrustAt, type Vehicle } from '../sim/vehicle';
 
-const COLOR_VEHICLE = 0x58cdf0;
-const COLOR_BOOSTER = 0xff7a2f;
-const COLOR_PAYLOAD = 0xd8e24a;
+// 冷灰的科技感配色。大块的橙与蓝会压过画面本身，也不够严肃 ——
+// 标记点与场坪只用不同明度的灰白，靠亮度而不是色相区分。
+const COLOR_VEHICLE = 0xdfe4ec;
+const COLOR_BOOSTER = 0xa8b0bd;
+const COLOR_PAYLOAD = 0xc7cdd8;
 
-const EARTH_COLOR = 0x14304f;
+/** 场坪补片的颜色 —— 与地形里"平原"那一档一致，接缝才不明显。 */
+const GROUND_COLOR = 0x212d21;
 /**
  * 地球球面的经向分段数（纬向取其一半）。多边形近似的弦中点会低于真实半径，
  * 塌陷量约为 R·(1−cos(π/N))：96 段时是 3.4 km，256 段降到 0.48 km。
@@ -42,28 +45,30 @@ const GROUND_APRON_RADIUS = 2000;
 const LAUNCH_COMPLEX_RADIUS = 40;
 
 // ── 构图参数 ────────────────────────────────────────────────────────────────
-/** 贴地时的机位距离 [m]：约让 66 m 的箭体占到画面高度的一半 */
-const VIEW_NEAR = 150;
-/** 拉开的上限 [m]：再远箭体就只剩画面高度的 8%，成了一个点 */
-const VIEW_FAR = 900;
-/** 每米高度把机位拉远多少米 —— 约在 8 km 高度达到上限 */
-const VIEW_GROWTH = 0.094;
-/** 机位低于目标的俯仰角 [rad]：为负才是"从下往上看" */
-const VIEW_TILT = (10 * Math.PI) / 180;
+/**
+ * 相机竖直视场角的一半的正切 × 2 —— 即"距离 D 处画面能装下多高"。
+ * FOV 48° 时约为 0.89·D，用来把"目标要占多少画面"换算成距离。
+ */
+const FRAME_HEIGHT_PER_DISTANCE = 2 * Math.tan((48 * Math.PI) / 180 / 2);
+/** 最近能拉到"目标占半个画面" */
+const NEAREST_SCREEN_FRACTION = 0.5;
+/** 默认构图让目标占画面的这个比例 —— 看得清，又留得住周围的环境 */
+const DEFAULT_SCREEN_FRACTION = 0.3;
 /** 机位离地的最低高度 [m]，免得钻到地底下 */
-const MIN_EYE_ALT = 12;
-/** 跟随视角允许拉到多远 [m] —— 给用户留出看全貌的余地 */
-const FOLLOW_MAX_DISTANCE = 400_000;
+const MIN_EYE_ALT = 10;
+/** 跟随视角能拉多远：至少这么远，实际取"一级回收全程"的包围尺度 [m] */
+const FOLLOW_MIN_MAX_DISTANCE = 60_000;
+const FOLLOW_MAX_DISTANCE_CAP = 3_000_000;
 /** 全局视角偏离发射场天顶的角度 [rad]，正值表示朝南偏 */
 const GLOBE_TILT = (38 * Math.PI) / 180;
 /** 全局视角的距离，以地球半径为单位 */
 const GLOBE_DISTANCE = 3.2;
 
 /**
- * 三个视角。「一级」在分离前跟随全箭，分离后跟随返场的一级；
- * 「荷载」在部署前跟随上面级，部署后跟随荷载 —— 都是同一个观察对象的连续故事。
+ * 四个视角。前三个都在分离/部署之前跟随它当时所属的那个飞行体，
+ * 于是每一个都是一条连续的故事线，而不是从半路凭空出现。
  */
-export type CameraTarget = 'booster' | 'payload' | 'globe';
+export type CameraTarget = 'booster' | 'upper' | 'payload' | 'globe';
 
 export interface SceneView {
   load(sol: MissionSolution): void;
@@ -80,42 +85,87 @@ export interface SceneView {
 
 const toVec = (v: Vec3) => new THREE.Vector3(v[0], v[1], v[2]);
 
-/** 由参数生成箭体：改直径、改推进剂量，模型会跟着变 —— 这正是原版缺的那一环。 */
+/** 箭体涂装：冷灰白的壳体、近黑的结构件、发动机的暗铜色。 */
+const MAT = {
+  shell: () => new THREE.MeshStandardMaterial({
+    color: 0xdadee6, metalness: 0.28, roughness: 0.42,
+  }),
+  shell2: () => new THREE.MeshStandardMaterial({
+    color: 0xc3cad6, metalness: 0.34, roughness: 0.38,
+  }),
+  dark: () => new THREE.MeshStandardMaterial({
+    color: 0x23272e, metalness: 0.55, roughness: 0.55,
+  }),
+  soot: () => new THREE.MeshStandardMaterial({
+    color: 0x14161a, metalness: 0.35, roughness: 0.85,
+  }),
+  nozzle: () => new THREE.MeshStandardMaterial({
+    color: 0x4a4038, metalness: 0.78, roughness: 0.4,
+  }),
+};
+
+/**
+ * 一级：贮箱 + 级间段 + 发动机舱 + 按真实台数排布的喷管 + 栅格舵 + 着陆腿。
+ * 尺寸全部由参数派生 —— 改直径、改推进剂量，模型会跟着变。
+ */
 function buildStage1(v: Vehicle): THREE.Group {
   const g = new THREE.Group();
   const r = v.stage1.diameter / 2;
   const h = v.stage1.height;
+  const n = v.stage1.engineCount;
 
-  const body = new THREE.Mesh(
-    new THREE.CylinderGeometry(r, r, h, 28, 1),
-    new THREE.MeshStandardMaterial({ color: 0xd6dbe4, metalness: 0.35, roughness: 0.45 }),
-  );
-  body.position.y = h / 2;
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(r, r, h * 0.93, 32, 1), MAT.shell());
+  body.position.y = h * 0.535;
   g.add(body);
 
-  const dark = new THREE.MeshStandardMaterial({ color: 0x2a2f38, metalness: 0.5, roughness: 0.6 });
+  // 级间段：颜色略深一档，和贮箱区分开
+  const inter = new THREE.Mesh(
+    new THREE.CylinderGeometry(r * 0.995, r * 0.995, h * 0.09, 32, 1), MAT.shell2(),
+  );
+  inter.position.y = h * 0.955;
+  g.add(inter);
 
-  // 发动机裙
-  const skirt = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.96, r * 1.02, h * 0.045, 24), dark);
-  skirt.position.y = h * 0.022;
-  g.add(skirt);
+  // 发动机舱：被羽流熏黑的那一段
+  const bay = new THREE.Mesh(
+    new THREE.CylinderGeometry(r * 0.99, r * 1.03, h * 0.065, 32, 1), MAT.soot(),
+  );
+  bay.position.y = h * 0.032;
+  g.add(bay);
 
-  // 栅格舵：四片，靠近顶端
+  // 喷管：中央一台 + 外圈 n−1 台，正是猎鹰 9 的八角形布局的简化
+  const nozzleGeom = new THREE.CylinderGeometry(r * 0.1, r * 0.17, h * 0.052, 12, 1, true);
+  const nozzleMat = MAT.nozzle();
+  const ring = Math.max(0, n - 1);
+  for (let i = 0; i < n; i++) {
+    const nz = new THREE.Mesh(nozzleGeom, nozzleMat);
+    if (i === 0 && n > 1) nz.position.set(0, -h * 0.012, 0);
+    else {
+      const a = (2 * Math.PI * (i - (n > 1 ? 1 : 0))) / Math.max(1, ring);
+      nz.position.set(Math.cos(a) * r * 0.62, -h * 0.012, Math.sin(a) * r * 0.62);
+    }
+    g.add(nz);
+  }
+
+  // 栅格舵：四片，收在级间段外侧
+  const finGeom = new THREE.BoxGeometry(r * 0.1, r * 0.95, r * 0.62);
+  const finMat = MAT.dark();
   for (let i = 0; i < 4; i++) {
-    const fin = new THREE.Mesh(new THREE.BoxGeometry(r * 0.14, r * 1.1, r * 0.75), dark);
     const a = (i * Math.PI) / 2;
-    fin.position.set(Math.cos(a) * r * 1.35, h * 0.9, Math.sin(a) * r * 1.35);
+    const fin = new THREE.Mesh(finGeom, finMat);
+    fin.position.set(Math.cos(a) * r * 1.22, h * 0.925, Math.sin(a) * r * 1.22);
     fin.rotation.y = -a;
     g.add(fin);
   }
 
-  // 着陆腿：四条，收在箭体下部
+  // 着陆腿：四条，收拢贴在箭体下部
+  const legGeom = new THREE.CylinderGeometry(r * 0.055, r * 0.075, h * 0.2, 8);
+  const legMat = MAT.dark();
   for (let i = 0; i < 4; i++) {
-    const leg = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.07, r * 0.05, h * 0.16, 8), dark);
     const a = (i * Math.PI) / 2 + Math.PI / 4;
-    leg.position.set(Math.cos(a) * r * 1.05, h * 0.075, Math.sin(a) * r * 1.05);
-    leg.rotation.z = -Math.cos(a) * 0.28;
-    leg.rotation.x = Math.sin(a) * 0.28;
+    const leg = new THREE.Mesh(legGeom, legMat);
+    leg.position.set(Math.cos(a) * r * 1.03, h * 0.105, Math.sin(a) * r * 1.03);
+    leg.rotation.z = -Math.cos(a) * 0.05;
+    leg.rotation.x = Math.sin(a) * 0.05;
     g.add(leg);
   }
   return g;
@@ -125,32 +175,85 @@ function buildStage2(v: Vehicle, withFairing: boolean): THREE.Group {
   const g = new THREE.Group();
   const r = v.stage2.diameter / 2;
   const h = v.stage2.height;
-  const shell = new THREE.MeshStandardMaterial({ color: 0xb9c2d0, metalness: 0.4, roughness: 0.4 });
-
-  const body = new THREE.Mesh(new THREE.CylinderGeometry(r, r, h, 24, 1), shell);
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(r, r, h, 28, 1), MAT.shell2());
   body.position.y = h / 2;
   g.add(body);
 
-  const nozzle = new THREE.Mesh(
-    new THREE.CylinderGeometry(r * 0.2, r * 0.42, h * 0.16, 16),
-    new THREE.MeshStandardMaterial({ color: 0x35302c, metalness: 0.7, roughness: 0.5 }),
+  // 推力结构：从贮箱底收进去一截，喷管才不是凭空长出来的
+  const skirt = new THREE.Mesh(
+    new THREE.CylinderGeometry(r * 0.55, r * 0.42, h * 0.07, 20, 1, true), MAT.soot(),
   );
-  nozzle.position.y = -h * 0.08;
+  skirt.position.y = -h * 0.02;
+  g.add(skirt);
+
+  // 真空版发动机的大喷管：面积比 165:1，外形上就是又长又张开的那一个
+  const nozzle = new THREE.Mesh(
+    new THREE.CylinderGeometry(r * 0.16, r * 0.46, h * 0.2, 20, 1, true), MAT.nozzle(),
+  );
+  nozzle.position.y = -h * 0.145;
   g.add(nozzle);
 
   if (withFairing) {
     const fr = v.fairingDiameter / 2;
     const fh = v.fairingHeight;
-    const cone = new THREE.Mesh(
-      new THREE.CylinderGeometry(fr * 0.06, fr, fh, 28, 1, true),
-      new THREE.MeshStandardMaterial({
-        color: 0xe9edf3, metalness: 0.2, roughness: 0.55, side: THREE.DoubleSide,
-      }),
+    // 整流罩：下半段是等直径的圆柱，上半段收成卵形头锥 —— 真实整流罩就是这个轮廓
+    const fairing = new THREE.Group();
+    const skinMat = new THREE.MeshStandardMaterial({
+      color: 0xeceff4, metalness: 0.16, roughness: 0.52, side: THREE.DoubleSide,
+    });
+    const barrel = new THREE.Mesh(
+      new THREE.CylinderGeometry(fr, fr, fh * 0.42, 32, 1, true), skinMat,
     );
-    cone.position.y = h + fh / 2;
-    cone.name = 'fairing';
-    g.add(cone);
+    barrel.position.y = fh * 0.21;
+    fairing.add(barrel);
+    const ogive = new THREE.Mesh(
+      new THREE.SphereGeometry(fr, 32, 20, 0, Math.PI * 2, 0, Math.PI / 2), skinMat,
+    );
+    ogive.scale.y = (fh * 0.58) / fr;
+    ogive.position.y = fh * 0.42;
+    fairing.add(ogive);
+    // 两瓣之间的分离缝
+    const seam = new THREE.Mesh(
+      new THREE.BoxGeometry(fr * 2.02, fh * 0.96, fr * 0.016),
+      new THREE.MeshBasicMaterial({ color: 0x9aa3b0 }),
+    );
+    seam.position.y = fh * 0.48;
+    fairing.add(seam);
+    fairing.position.y = h;
+    fairing.name = 'fairing';
+    g.add(fairing);
   }
+  return g;
+}
+
+/** 荷载：一颗带太阳翼的卫星，比一个方块更像"送上去的东西"。 */
+function buildPayload(): THREE.Group {
+  const g = new THREE.Group();
+  const side = Math.sqrt(PAYLOAD_DRAG_AREA);
+  const bus = new THREE.Mesh(
+    new THREE.BoxGeometry(side * 0.8, side * 0.8, side * 1.1),
+    new THREE.MeshStandardMaterial({ color: 0x8f9099, metalness: 0.62, roughness: 0.34 }),
+  );
+  g.add(bus);
+  const panelMat = new THREE.MeshStandardMaterial({
+    color: 0x1d2536, metalness: 0.5, roughness: 0.3, side: THREE.DoubleSide,
+  });
+  for (const s of [-1, 1]) {
+    const panel = new THREE.Mesh(new THREE.PlaneGeometry(side * 2.1, side * 0.72), panelMat);
+    panel.position.x = s * side * 1.5;
+    panel.rotation.y = Math.PI / 2;
+    panel.rotation.x = Math.PI / 2;
+    g.add(panel);
+  }
+  const dish = new THREE.Mesh(
+    new THREE.SphereGeometry(side * 0.28, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2),
+    new THREE.MeshStandardMaterial({
+      color: 0xc8ccd4, metalness: 0.4, roughness: 0.45, side: THREE.DoubleSide,
+    }),
+  );
+  dish.position.y = -side * 0.4;
+  dish.rotation.x = Math.PI;
+  g.add(dish);
   return g;
 }
 
@@ -178,12 +281,68 @@ function marker(color: number): THREE.Sprite {
   return sprite;
 }
 
+/**
+ * 程序化地形高度场，取值 −1（深海）到 +1（高山）。
+ *
+ * 用几层不同频率的正弦叠加而成 —— 不下载任何贴图，也不引入噪声库，
+ * 但足以生成大陆、海岸线与山脉的走向。同一个方向永远得到同一个值，
+ * 因此地形是确定的，不会每次发射都换一张脸。
+ */
+function terrainHeight(x: number, y: number, z: number): number {
+  const octave = (fx: number, fy: number, fz: number, phase: number) =>
+    Math.sin(x * fx + phase) * Math.cos(y * fy + phase * 1.7)
+    + Math.sin(z * fz + phase * 0.6) * Math.cos(x * fy - phase);
+  return (
+    octave(2.1, 1.7, 2.4, 0.0) * 0.5
+    + octave(4.3, 5.1, 3.7, 1.3) * 0.28
+    + octave(9.7, 8.3, 11.1, 2.6) * 0.14
+    + octave(19.3, 21.7, 17.9, 4.1) * 0.06
+  ) * 0.62;
+}
+
+/** 地形配色：深海 → 浅海 → 海滩 → 平原 → 高地 → 雪线。 */
+function terrainColor(h: number, out: THREE.Color): THREE.Color {
+  if (h < -0.18) return out.setRGB(0.031, 0.086, 0.169);   // 深海
+  if (h < 0) return out.setRGB(0.055, 0.145, 0.243);       // 浅海
+  if (h < 0.03) return out.setRGB(0.216, 0.216, 0.184);    // 海岸
+  if (h < 0.22) return out.setRGB(0.129, 0.176, 0.129);    // 平原
+  if (h < 0.42) return out.setRGB(0.196, 0.188, 0.153);    // 丘陵
+  if (h < 0.58) return out.setRGB(0.259, 0.243, 0.224);    // 高地
+  return out.setRGB(0.72, 0.74, 0.76);                     // 雪线
+}
+
+/** 陆地相对海平面的视觉抬升 [m]。真实起伏只有几公里，放大后才在轨道高度看得出来。 */
+const TERRAIN_RELIEF = 26_000;
+
 function buildEarth(): THREE.Group {
   const group = new THREE.Group();
 
+  // 地形：按方向算高度场，海面压平到基准半径，陆地抬起来并按高度着色。
+  // 于是从轨道上能看见大陆与海岸线，从高空能看见山脉的走向。
+  const globe = new THREE.SphereGeometry(EARTH_RADIUS, EARTH_SEGMENTS, EARTH_SEGMENTS / 2);
+  const pos = globe.attributes.position as THREE.BufferAttribute;
+  const colors = new Float32Array(pos.count * 3);
+  const c = new THREE.Color();
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const len = Math.hypot(x, y, z) || 1;
+    const h = terrainHeight(x / len, y / len, z / len);
+    terrainColor(h, c);
+    colors[i * 3] = c.r;
+    colors[i * 3 + 1] = c.g;
+    colors[i * 3 + 2] = c.b;
+    if (h > 0) {
+      const lift = 1 + (h * TERRAIN_RELIEF) / EARTH_RADIUS;
+      pos.setXYZ(i, x * lift, y * lift, z * lift);
+    }
+  }
+  globe.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  globe.computeVertexNormals();
   group.add(new THREE.Mesh(
-    new THREE.SphereGeometry(EARTH_RADIUS, EARTH_SEGMENTS, EARTH_SEGMENTS / 2),
-    new THREE.MeshStandardMaterial({ color: EARTH_COLOR, roughness: 0.95, metalness: 0.05 }),
+    globe,
+    new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, metalness: 0.04 }),
   ));
 
   // 经纬网：程序化生成，零下载量，也比贴图更有工程图的味道。
@@ -266,7 +425,7 @@ function buildStars(): THREE.Points {
   );
 }
 
-/** 场坪：地面补片 + 圆盘 + 外圈 + 指示光柱，按真实半径建模。 */
+/** 场坪：地面补片 + 圆盘 + 外圈标线，按真实半径建模。 */
 function buildPad(radius: number, color: number): THREE.Group {
   const g = new THREE.Group();
 
@@ -276,7 +435,7 @@ function buildPad(radius: number, color: number): THREE.Group {
   // 在场坪周围铺一块切平面补片：两公里半径内它与真实球面的偏差不到 0.4 m。
   const apron = new THREE.Mesh(
     new THREE.CircleGeometry(GROUND_APRON_RADIUS, 64),
-    new THREE.MeshStandardMaterial({ color: EARTH_COLOR, roughness: 1, side: THREE.DoubleSide }),
+    new THREE.MeshStandardMaterial({ color: GROUND_COLOR, roughness: 1, side: THREE.DoubleSide }),
   );
   apron.rotation.x = -Math.PI / 2;
   apron.position.y = -0.5;
@@ -284,27 +443,31 @@ function buildPad(radius: number, color: number): THREE.Group {
 
   const disc = new THREE.Mesh(
     new THREE.CircleGeometry(radius, 48),
-    new THREE.MeshStandardMaterial({ color: 0x2a2f38, roughness: 0.9, side: THREE.DoubleSide }),
+    new THREE.MeshStandardMaterial({ color: 0x23262b, roughness: 0.92, side: THREE.DoubleSide }),
   );
   disc.rotation.x = -Math.PI / 2;
   g.add(disc);
 
   const ring = new THREE.Mesh(
-    new THREE.RingGeometry(radius * 0.86, radius, 48),
-    new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, transparent: true, opacity: 0.9 }),
+    new THREE.RingGeometry(radius * 0.9, radius, 48),
+    new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, transparent: true, opacity: 0.55 }),
   );
   ring.rotation.x = -Math.PI / 2;
   ring.position.y = 0.6;
   g.add(ring);
 
-  const beam = new THREE.Mesh(
-    new THREE.CylinderGeometry(radius * 0.1, radius * 0.1, radius * 40, 8, 1, true),
-    new THREE.MeshBasicMaterial({
-      color, transparent: true, opacity: 0.12, side: THREE.DoubleSide, depthWrite: false,
-    }),
-  );
-  beam.position.y = radius * 20;
-  g.add(beam);
+  // 场坪边上的四个角标 —— 近景时给箭体一个尺度参照，比一根冲天光柱克制得多
+  const markMat = new THREE.MeshBasicMaterial({
+    color, transparent: true, opacity: 0.45, side: THREE.DoubleSide,
+  });
+  for (let i = 0; i < 4; i++) {
+    const a = (i * Math.PI) / 2 + Math.PI / 4;
+    const mark = new THREE.Mesh(new THREE.PlaneGeometry(radius * 0.26, radius * 0.04), markMat);
+    mark.rotation.x = -Math.PI / 2;
+    mark.rotation.z = -a;
+    mark.position.set(Math.cos(a) * radius * 1.16, 0.4, Math.sin(a) * radius * 1.16);
+    g.add(mark);
+  }
   return g;
 }
 
@@ -397,6 +560,8 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
   let lastFocusKey = '';
   /** 需要重新构图（切换视角、重新解算）—— 之后就把镜头交给用户 */
   let needsReframe = true;
+  /** 跟随视角能拉多远：取一级回收弹道的包围尺度，正好装得下整条回收航段 */
+  let recoveryExtent = FOLLOW_MIN_MAX_DISTANCE;
   /** 上一帧的注视点，用于跟随时保持用户选定的相对方位 */
   const prevLook = new THREE.Vector3();
 
@@ -504,11 +669,7 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     fairingJettisonTime = next.fairingJettisonTime;
 
     // 荷载的可见尺寸取自仿真里给它的迎风面积，两边说的是同一个东西
-    const payloadSide = Math.sqrt(PAYLOAD_DRAG_AREA);
-    payloadMesh = track(new THREE.Mesh(
-      new THREE.BoxGeometry(payloadSide, payloadSide, payloadSide * 1.6),
-      new THREE.MeshStandardMaterial({ color: COLOR_PAYLOAD, metalness: 0.6, roughness: 0.35 }),
-    ), world);
+    payloadMesh = track(buildPayload(), world);
 
     for (const [key, color] of [
       ['stack', COLOR_VEHICLE], ['booster', COLOR_BOOSTER],
@@ -526,6 +687,21 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
       track(trail.line, world);
       trails.push(trail);
     }
+
+    // 「最远能拉多远」按一级回收弹道的实际尺度来定：从分离点到着陆场的直线距离，
+    // 于是拉到底恰好能把整条回收航段收进画面，而不是一个拍脑袋的常数。
+    const bt = next.booster;
+    let extent = FOLLOW_MIN_MAX_DISTANCE;
+    if (bt.times.length > 1) {
+      const a = rotateZ(bt.frames[0].pos, -next.omega * bt.times[0]);
+      const b = rotateZ(
+        bt.frames[bt.times.length - 1].pos, -next.omega * bt.times[bt.times.length - 1],
+      );
+      extent = Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) * 1.6;
+    }
+    recoveryExtent = Math.min(
+      FOLLOW_MAX_DISTANCE_CAP, Math.max(FOLLOW_MIN_MAX_DISTANCE, extent),
+    );
 
     resize();
   }
@@ -580,46 +756,49 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
    * 轨迹结束后停在最后一帧，而不是把镜头甩走 —— 一级在触地那一刻轨迹就结束，
    * 若此时切走，全片最精彩的一幕正好被切掉。
    */
-  function followed(t: number): { key: string; f: BodyFrame } | null {
+  function followed(t: number): { key: string; f: BodyFrame; size: number } | null {
     if (!sol) return null;
-    const pick = (key: string, tr: Track): { key: string; f: BodyFrame } | null => {
-      const f = sampleActive(tr, t);
-      if (f) return { key, f };
-      const n = tr.times.length;
-      return n > 0 && t >= tr.times[n - 1] ? { key, f: tr.frames[n - 1] } : null;
+    const v = sol.vehicle;
+    const sizes: Record<string, number> = {
+      stack: v.totalHeight,
+      booster: v.stage1.height,
+      upper: v.stage2.height + (v.fairingMass > 0 ? v.fairingHeight : 0),
+      payload: Math.sqrt(PAYLOAD_DRAG_AREA) * 3,
     };
-    return target === 'booster'
-      ? pick('stack', sol.stack) ?? pick('booster', sol.booster)
-      : pick('stack', sol.stack) ?? pick('upper', sol.upper) ?? pick('payload', sol.payload);
+    const pick = (key: string, tr: Track) => {
+      const f = sampleActive(tr, t);
+      if (f) return { key, f, size: sizes[key] };
+      const n = tr.times.length;
+      return n > 0 && t >= tr.times[n - 1]
+        ? { key, f: tr.frames[n - 1], size: sizes[key] } : null;
+    };
+    const stack = () => pick('stack', sol!.stack);
+    if (target === 'booster') return stack() ?? pick('booster', sol.booster);
+    if (target === 'upper') return stack() ?? pick('upper', sol.upper);
+    return stack() ?? pick('upper', sol.upper) ?? pick('payload', sol.payload);
   }
 
   /**
-   * 按**人看东西的常理**构图。
+   * 默认构图：**水平侧视**，以目标为中心。
    *
-   * 关键是机位永远放在目标的正南方、并且略低于目标：
-   *  · 于是画面里"上"就是天，火箭起飞时是向上走的，不是俯视看它变小；
-   *  · 正南看向正北时，东在画面右侧 —— 火箭自西向东加速，就是向右上方飞；
-   *  · 一级返场时同样是从地面仰视它落下来，而不是从天上俯瞰。
-   * 机位高度有下限，不会钻到地底下去。
+   *  · 视线水平 —— 画面里"上"就是天，火箭起飞是向上走的，不是被俯视着看它变小；
+   *  · 机位在目标正南方，正南看向正北时东在画面右侧，
+   *    于是自西向东加速就是向右上方飞；
+   *  · 距离按"目标要占多少画面"反算，所以不管看的是 42 m 的一级还是 3 m 的卫星，
+   *    观感都一样大。机位高度有下限，不会钻到地底下去。
    */
-  function frameShot(f: BodyFrame, t: number): { eye: THREE.Vector3; look: THREE.Vector3 } {
+  function frameShot(
+    f: BodyFrame, t: number, size: number,
+  ): { eye: THREE.Vector3; look: THREE.Vector3 } {
     const p = toWorld(f.pos, t);
     const { north, up } = enuFrame(p);
-    const size = sol!.vehicle.totalHeight;
+    // 箭体的原点在尾部，看的是它的中段
     const look = toVec(p).addScaledVector(toVec(up), size * 0.45);
-
-    // 起飞时贴身（像电视转播的那种近景），升空后拉开，但有上限 ——
-    // 不设上限的话火箭很快就缩成一个点，那就不叫"看火箭"了。
-    const alt = Math.max(0, f.alt);
-    const dist = Math.min(VIEW_FAR, VIEW_NEAR + alt * VIEW_GROWTH);
-    const eye = look.clone()
-      .addScaledVector(toVec(north), -dist * Math.cos(VIEW_TILT))
-      .addScaledVector(toVec(up), -dist * Math.sin(VIEW_TILT));
+    const dist = size / (DEFAULT_SCREEN_FRACTION * FRAME_HEIGHT_PER_DISTANCE);
+    const eye = look.clone().addScaledVector(toVec(north), -dist);
 
     const eyeAlt = altitudeOf([eye.x, eye.y, eye.z]);
-    if (eyeAlt < MIN_EYE_ALT) {
-      eye.addScaledVector(toVec(up), MIN_EYE_ALT - eyeAlt);
-    }
+    if (eyeAlt < MIN_EYE_ALT) eye.addScaledVector(toVec(up), MIN_EYE_ALT - eyeAlt);
     return { eye, look };
   }
 
@@ -661,10 +840,12 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
 
     const chosen = target === 'globe' ? null : followed(t);
     if (chosen) {
-      const shot = frameShot(chosen.f, t);
+      const shot = frameShot(chosen.f, t, chosen.size);
       controls.target.copy(shot.look);
-      controls.minDistance = sol.vehicle.totalHeight * 0.6;
-      controls.maxDistance = FOLLOW_MAX_DISTANCE;
+      // 最近拉到目标占半个画面；最远拉到能把一级回收的整条弹道装进画面
+      controls.minDistance = chosen.size
+        / (NEAREST_SCREEN_FRACTION * FRAME_HEIGHT_PER_DISTANCE);
+      controls.maxDistance = recoveryExtent;
       if (needsReframe || chosen.key !== lastFocusKey) {
         camera.up.copy(toVec(enuFrame(toWorld(chosen.f.pos, t)).up));
         camera.position.copy(shot.eye);

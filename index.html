@@ -9,6 +9,10 @@
 </head>
 <body>
 
+<!-- 固定在视口后面的背景层：随滚动进度变化，见 styles.css 的 .page-bg -->
+<div class="page-bg" aria-hidden="true"></div>
+<div class="scroll-line" aria-hidden="true"></div>
+
 <header class="topbar">
   <!-- 不能用 <a href="#prep">：地址栏的 hash 是参数分享链接，跳锚点会把它冲掉，
        刷新后 35 个参数全部回到默认值 —— 用户辛苦调的构型就这么没了。 -->

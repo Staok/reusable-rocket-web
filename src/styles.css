@@ -61,6 +61,31 @@ button, input { font: inherit; color: inherit; }
 h1, h2, h3 { line-height: 1.25; font-weight: 650; letter-spacing: -0.01em; }
 em { font-style: normal; }
 
+/* ── 随滚动变化的背景 ────────────────────────────────────────────────────
+   --scroll 由 main.ts 写入（0 = 页顶，1 = 页底），合并进一次 rAF。
+   往下滚就像从太空缓缓下降回大气层：地平辉光升上来，橙色的晨昏线掠过，
+   底色由近黑的深空转成带蓝的高空。全部只动 background-position 与颜色，
+   不触发布局，滚动依然是合成器的活。 */
+.page-bg {
+  position: fixed; inset: 0; z-index: -2; pointer-events: none;
+  background:
+    /* 地平辉光：随滚动从画面下方升起来 */
+    radial-gradient(140% 70% at 50% calc(150% - var(--scroll, 0) * 92%),
+      rgba(84, 168, 232, calc(0.05 + var(--scroll, 0) * 0.17)), transparent 62%),
+    /* 晨昏线：一抹暖色，滚到中段最明显 */
+    radial-gradient(80% 50% at calc(96% - var(--scroll, 0) * 62%) calc(6% + var(--scroll, 0) * 30%),
+      rgba(255, 132, 62, calc(0.04 + var(--scroll, 0) * 0.09)), transparent 60%),
+    linear-gradient(180deg, #03050b 0%, #05080f 42%, #070c18 100%);
+  transition: background-position 0.2s linear;
+}
+
+/* 顶栏下沿的滚动进度线 */
+.scroll-line {
+  position: fixed; top: 0; left: 0; z-index: 61; height: 2px;
+  width: calc(var(--scroll, 0) * 100%);
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.55));
+}
+
 /* ── 顶栏 ────────────────────────────────────────────────────────────── */
 
 .topbar {
@@ -691,7 +716,7 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
   padding: 6px 14px; border-radius: 999px; font-size: 12.5px; transition: all 0.15s ease;
 }
 .cam-bar button:hover { color: var(--text); background: var(--surface); }
-.cam-bar button.is-on { color: #170a02; background: var(--data); font-weight: 600; }
+.cam-bar button.is-on { color: #0a0d14; background: rgba(255, 255, 255, 0.88); font-weight: 600; }
 
 /* 画面右侧的竖直缩放条 —— 与滚轮 / 双指缩放双向同步 */
 .zoom-rail {
@@ -771,33 +796,50 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
   padding: 18px 20px 14px;
   display: flex; flex-direction: column; gap: 4px;
 }
-/* 弧形进度条 —— 仿发射直播：中间一道弧串起全部节点，两端是一二级的圆环仪表 */
+/* 底部一排：左下角一级、中间弧线、右下角二级。
+   配色一律冷灰，状态靠亮度而不是色相区分 —— 大块的橙蓝会压过画面本身。 */
+.tl-row { display: flex; align-items: flex-end; gap: clamp(10px, 2vw, 26px); }
+
+.tl-stage { flex: none; width: clamp(72px, 8vw, 104px); }
+.tl-engines { display: block; width: 100%; aspect-ratio: 1; }
+.tl-hull {
+  fill: rgba(255, 255, 255, 0.03);
+  stroke: rgba(255, 255, 255, 0.2); stroke-width: 1.5;
+}
+.tl-engine { fill: #fff; }
+.tl-meter {
+  height: 4px; margin-top: 7px; border-radius: 2px; overflow: hidden;
+  background: rgba(255, 255, 255, 0.12);
+}
+.tl-meter i {
+  display: block; height: 100%; background: rgba(255, 255, 255, 0.72);
+  transition: width 0.12s linear;
+}
+.tl-stage-cap {
+  display: flex; justify-content: space-between; align-items: baseline;
+  margin-top: 5px; font-size: 11px; color: var(--text-3); letter-spacing: 0.06em;
+}
+.tl-stage-cap b { font-family: var(--mono); font-size: 11.5px; color: var(--text-2); }
+
 .tl-svg {
-  display: block; width: 100%; height: clamp(84px, 11vw, 116px);
+  flex: 1; display: block; min-width: 0; height: clamp(72px, 9vw, 96px);
   cursor: pointer; touch-action: none; overflow: visible;
 }
-.tl-svg:focus-visible { outline: 2px solid var(--data); outline-offset: 4px; border-radius: 8px; }
+.tl-svg:focus-visible { outline: 2px solid rgba(255, 255, 255, 0.5); outline-offset: 4px; }
 .tl-arc-bg {
-  fill: none; stroke: rgba(255, 255, 255, 0.15); stroke-width: 3; stroke-linecap: round;
+  fill: none; stroke: rgba(255, 255, 255, 0.14); stroke-width: 2.5; stroke-linecap: round;
 }
 .tl-arc-fill {
-  fill: none; stroke: var(--ignite); stroke-width: 3.5; stroke-linecap: round;
+  fill: none; stroke: rgba(255, 255, 255, 0.82); stroke-width: 2.5; stroke-linecap: round;
 }
 .tl-arc-head {
-  fill: #fff; stroke: rgba(255, 122, 47, 0.55); stroke-width: 4; pointer-events: none;
+  fill: #fff; stroke: rgba(255, 255, 255, 0.28); stroke-width: 4; pointer-events: none;
 }
 .tl-ev {
-  fill: var(--text-3); cursor: pointer; transition: fill 0.15s ease, r 0.15s ease;
+  fill: rgba(255, 255, 255, 0.32); cursor: pointer; transition: fill 0.15s ease;
 }
 .tl-ev:hover { fill: #fff; }
-.tl-ev.is-near { fill: var(--ignite); }
-.tl-gauge-value {
-  fill: var(--text); font-family: var(--mono); font-size: 13px; font-weight: 600;
-  paint-order: stroke; stroke: rgba(3, 5, 12, 0.85); stroke-width: 3px;
-}
-.tl-gauge-name {
-  fill: var(--text-3); font-family: var(--sans); font-size: 11.5px; letter-spacing: 0.08em;
-}
+.tl-ev.is-near { fill: #fff; }
 
 .tl-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .tl-btn {
@@ -807,14 +849,16 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
 }
 .tl-btn:hover { background: var(--surface-2); }
 .tl-time { font-family: var(--mono); font-size: 14px; min-width: 128px; }
-.tl-time b { color: var(--data); }
+.tl-time b { color: var(--text); }
 .tl-speeds { display: flex; gap: 4px; margin-left: auto; }
 .tl-speeds button {
   background: none; border: 1px solid var(--line); border-radius: 8px;
   padding: 4px 11px; cursor: pointer; font-size: 12px; color: var(--text-3);
   font-family: var(--mono);
 }
-.tl-speeds button.is-on { background: var(--data); color: #041018; border-color: transparent; }
+.tl-speeds button.is-on {
+  background: rgba(255, 255, 255, 0.88); color: #0a0d14; border-color: transparent;
+}
 .tl-phase { font-size: 13px; color: var(--text-2); }
 
 /* ── 通知 ────────────────────────────────────────────────────────────── */

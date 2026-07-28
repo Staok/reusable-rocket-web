@@ -281,5 +281,25 @@ window.addEventListener('scroll', syncScroll, { passive: true });
 window.addEventListener('resize', syncScroll);
 syncScroll();
 
+// 首页各小节进场时淡入。一次性触发后就撤销观察，滚回去不再闪。
+// .reveal 由 JS 添加而非写死在 HTML 里：观察器不可用时内容保持可见，
+// 绝不允许"没有 JS 就没有正文"。"减少动态"偏好由样式表统一把关。
+if ('IntersectionObserver' in window) {
+  const io = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      if (e.isIntersecting) {
+        e.target.classList.add('is-seen');
+        io.unobserve(e.target);
+      }
+    }
+    // threshold 按目标自身高度算：这些小节高达两三千像素，取比例会让
+    // 读者先滚过几百像素的空白。改用"越过视口下缘 10% 线就算进场"。
+  }, { threshold: 0, rootMargin: '0px 0px -10% 0px' });
+  for (const block of Array.from(document.querySelectorAll('#view-prep .block'))) {
+    block.classList.add('reveal');
+    io.observe(block);
+  }
+}
+
 refreshAll();
 requestAnimationFrame(frame);

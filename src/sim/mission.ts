@@ -180,6 +180,22 @@ export const sampleActive = (track: Track, t: number): BodyFrame | null =>
   trackActiveAt(track, t) ? sampleTrack(track, t) : null;
 
 /**
+ * 活跃时取样；轨迹结束后**停在最后一帧**（开始前仍为 null）。
+ * tf 是帧自己的采样时刻 —— 地固系渲染必须用它转换：着陆的一级是钉在
+ * 场坪上的，用回放时刻转的话它会随地球自转滑走（任务结尾漂出上千公里）。
+ */
+export function sampleHeld(
+  track: Track, t: number,
+): { f: BodyFrame; tf: number; held: boolean } | null {
+  const f = sampleActive(track, t);
+  if (f) return { f, tf: t, held: false };
+  const n = track.times.length;
+  return n > 0 && t >= track.times[n - 1]
+    ? { f: track.frames[n - 1], tf: track.times[n - 1], held: true }
+    : null;
+}
+
+/**
  * 此刻的"主飞行器"：级间分离前是整箭，分离后是上面级。
  * HUD、遥测曲线、相机三处都要这个判断，集中在这里避免三份规则各自漂移。
  */
@@ -386,18 +402,37 @@ interface AscentOutcome {
  *
  * 返回真正离地时刻的状态。
  */
-function padHold(start: BodyState, stage: Stage, floorPropellant: number) {
+function padHold(
+  start: BodyState, stage: Stage, floorPropellant: number, omega: number,
+  track: Track, forces: BodyForces,
+) {
   let body = start;
   let t = 0;
   const full = thrustAt(stage, 0);
   const weight = () => body.mass * norm(gravityAccel(body.pos));
   const step = 0.05;
+  let nextRecord = 0;
   while ((t < IGNITION_HOLD || full <= weight()) && body.propellant > floorPropellant && t < 900) {
-    // 推力爬升期间流量同比例减少 —— 烧掉的推进剂要对得上实际产生的推力
+    // 推力爬升期间流量同比例减少 —— 烧掉的推进剂要对得上实际产生的推力。
+    // 油门按爬升比例记录，仪表盘与尾焰因此能看见推力起来的过程。
     const ramp = Math.min(1, t / IGNITION_HOLD);
+    if (t >= nextRecord - 1e-9) {
+      record(track, t, body, { throttle: ramp, dir: enuFrame(body.pos).up }, forces);
+      nextRecord = t + 1;
+    }
     const mdot = (full * ramp) / (stage.ispSL * G0);
     const burn = Math.min(mdot * step, body.propellant - floorPropellant);
-    body = { ...body, mass: body.mass - burn, propellant: body.propellant - burn };
+    // 台上箭体在惯性系里随地球走圆弧，位置与速度每步同步旋转 —— 不转的话，
+    // 地固系画面里火箭会以地表自转线速度（约 0.4 km/s）滑出发射台。
+    // 轨迹按秒记帧：只记两端时，长托举（推力不足可达十几分钟）的弦割
+    // 会让回放中的箭体沉到地面以下几公里再冒出来。
+    body = {
+      ...body,
+      pos: rotateZ(body.pos, omega * step),
+      vel: rotateZ(body.vel, omega * step),
+      mass: body.mass - burn,
+      propellant: body.propellant - burn,
+    };
     t += step;
   }
   return { body, t };
@@ -439,8 +474,7 @@ function solveAscent(
   };
 
   // —— 发射台约束 ——
-  const hold = padHold(start, v.stage1, mecoAt);
-  record(stackTrack, 0, start, { throttle: 1, dir: enuFrame(start.pos).up }, f1);
+  const hold = padHold(start, v.stage1, mecoAt, omega, stackTrack, f1);
   events.push({
     t: 0, key: 'ignition', label: '点火',
     detail: `${v.stage1.engineCount} 台发动机点着，推力爬升中 —— 压紧装置要等推力确认后才松开`,
@@ -979,6 +1013,7 @@ function finishLanding(
     last.pos = surfaceOf(last.pos);
     last.vel = [0, 0, 0];
     last.throttle = 0;
+    last.thrust = 0;
     last.alt = 0;
     last.speed = 0;
     last.q = 0;

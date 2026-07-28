@@ -13,10 +13,10 @@
  */
 
 import {
-  currentEvent, sampleActive,
+  currentEvent, sampleHeld,
   type MissionEvent, type MissionSolution, type Track,
 } from '../sim/mission';
-import { thrustAt, type Stage } from '../sim/vehicle';
+import { engineOffsets, thrustAt, type Stage } from '../sim/vehicle';
 import { byId, el, missionTime } from './format';
 
 /** 0 表示「自动」：按距最近事件的远近动态变速。 */
@@ -27,8 +27,8 @@ const AUTO_LEAD_SECONDS = 9;
 const AUTO_MAX = 260;
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
-/** 弧线在 viewBox 里的横向起止与下垂量 */
-const ARC = { x0: 26, x1: 974, y: 26, sag: 54 };
+/** 弧线在 viewBox 里的横向起止与下垂量 —— 向下弯，和发射直播里的一样 */
+const ARC = { x0: 26, x1: 974, y: 22, sag: 62 };
 /**
  * 每个「事件之间的区段」至少占弧长的这个比例。
  * 纯按时间比例排布的话，起飞到着陆的十来个节点会全挤在最左边几个像素里，
@@ -76,22 +76,19 @@ function makeStagePanel(label: string, side: 'left' | 'right') {
 
   return {
     node: box,
-    /** 按台数重建发动机圆点。台数是参数，可能每次发射都不一样。 */
+    /** 按台数重建发动机圆点。布局与三维喷管群共用 engineOffsets。 */
     build(n: number) {
       for (const e of engines) e.remove();
       engines.length = 0;
-      const ring = Math.max(1, n - 1);
-      // 台数多时圆点要小一些，才不会挤在一起
-      const r = n <= 1 ? 15 : Math.min(11, 62 / Math.sqrt(ring) / 2);
-      for (let i = 0; i < n; i++) {
-        let cx = 50;
-        let cy = 50;
-        if (!(i === 0 && n > 1)) {
-          const a = (2 * Math.PI * (i - (n > 1 ? 1 : 0))) / ring - Math.PI / 2;
-          cx = 50 + Math.cos(a) * 27;
-          cy = 50 + Math.sin(a) * 27;
-        }
-        const dot = svgEl('circle', { cx, cy, r, class: 'tl-engine' });
+      // 单台就是居中的一个大圆。多台时小圆半径以"外圈相邻两台不相碰"
+      // 为上限（半径 27 的圆周上留两成缝隙）；外圈只有一两台时放不满，不设限。
+      const ring = n - 1;
+      const fit = ring > 1 ? 27 * Math.sin(Math.PI / ring) * 0.82 : Infinity;
+      const r = n <= 1 ? 15 : Math.min(11, fit);
+      for (const [ox, oy] of engineOffsets(n)) {
+        const dot = svgEl('circle', {
+          cx: 50 + ox * 27, cy: 50 + oy * 27, r, class: 'tl-engine',
+        });
         svg.append(dot);
         engines.push(dot);
       }
@@ -242,7 +239,8 @@ export function createTimeline(): Timeline {
   /**
    * 取某一级此刻的「点火台数 + 油门 + 剩余推进剂」。
    * 一级在分离前藏在全箭轨迹里、分离后才有自己的轨迹；二级点火前还没有轨迹。
-   * 轨迹结束后保持最后一帧 —— 圆盘不该在着陆那一刻突然清零。
+   * 轨迹结束后停在最后一帧（sampleHeld）—— 圆盘不该在着陆那一刻突然清零，
+   * 但发动机是关了的。
    */
   function stageState(tracks: Track[], stage: Stage) {
     const total = stage.propellantTotal;
@@ -253,18 +251,16 @@ export function createTimeline(): Timeline {
         : 0;
       return { lit, thr: f.throttle, frac: total > 0 ? f.propellant / total : 0 };
     };
+    // 活跃的轨迹优先；全结束了才用停帧（后面的轨迹覆盖前面的 —— 一级的
+    // 故事是 stack → booster，最终状态在 booster 那条上）
+    let ended: { f: Parameters<typeof from>[0] } | null = null;
     for (const tr of tracks) {
-      const f = sampleActive(tr, time);
-      if (f) return from(f);
+      const s = sampleHeld(tr, time);
+      if (!s) continue;
+      if (!s.held) return from(s.f);
+      ended = s;
     }
-    let last: ReturnType<typeof from> | null = null;
-    for (const tr of tracks) {
-      const n = tr.times.length;
-      if (n > 0 && time >= tr.times[n - 1]) {
-        last = { ...from(tr.frames[n - 1]), lit: 0, thr: 0 };
-      }
-    }
-    return last ?? { lit: 0, thr: 0, frac: 1 };
+    return ended ? { ...from(ended.f), lit: 0, thr: 0 } : { lit: 0, thr: 0, frac: 1 };
   }
 
   function render() {

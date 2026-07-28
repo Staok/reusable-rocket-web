@@ -79,6 +79,53 @@ em { font-style: normal; }
   transition: background-position 0.2s linear;
 }
 
+/* 地球边缘：一道细蓝弧线随滚动从画面下方升上来 —— "正在降回地球"。
+   弧本身是静态渐变，滚动只动 transform 与 opacity，全程合成器作业。 */
+.page-limb {
+  position: fixed; left: -24vw; right: -24vw; bottom: -46vh; height: 64vh;
+  z-index: -1; pointer-events: none;
+  background: radial-gradient(72% 190% at 50% 100%,
+    transparent 59.2%, rgba(120, 175, 240, 0.32) 59.7%,
+    rgba(120, 175, 240, 0.06) 62%, transparent 66%);
+  transform: translateY(calc((1 - var(--scroll, 0)) * 30vh));
+  opacity: calc(var(--scroll, 0) * 1.3 - 0.15);
+}
+
+/* 两层星野以不同速度随滚动上移 —— 纵深感；滚向页底（降回大气）时渐渐隐去 */
+.page-bg::before, .page-bg::after {
+  content: ''; position: absolute; inset: -22% 0;
+  background-repeat: repeat;
+}
+.page-bg::before {
+  background-image:
+    radial-gradient(1.3px 1.3px at 11% 21%, rgba(255, 255, 255, 0.5), transparent 60%),
+    radial-gradient(1px 1px at 37% 67%, rgba(255, 255, 255, 0.36), transparent 60%),
+    radial-gradient(1.5px 1.5px at 62% 33%, rgba(214, 228, 255, 0.46), transparent 60%),
+    radial-gradient(1px 1px at 83% 77%, rgba(255, 255, 255, 0.3), transparent 60%),
+    radial-gradient(1.1px 1.1px at 25% 90%, rgba(255, 240, 220, 0.34), transparent 60%),
+    radial-gradient(1.2px 1.2px at 92% 11%, rgba(255, 255, 255, 0.42), transparent 60%);
+  background-size: 520px 520px;
+  transform: translateY(calc(var(--scroll, 0) * -5vh));
+  opacity: calc(0.85 - var(--scroll, 0) * 0.45);
+}
+.page-bg::after {
+  background-image:
+    radial-gradient(1px 1px at 17% 44%, rgba(255, 255, 255, 0.3), transparent 60%),
+    radial-gradient(0.9px 0.9px at 49% 12%, rgba(255, 255, 255, 0.26), transparent 60%),
+    radial-gradient(1px 1px at 71% 58%, rgba(214, 228, 255, 0.3), transparent 60%),
+    radial-gradient(0.8px 0.8px at 88% 84%, rgba(255, 255, 255, 0.22), transparent 60%),
+    radial-gradient(0.9px 0.9px at 33% 79%, rgba(255, 255, 255, 0.24), transparent 60%);
+  background-size: 300px 300px;
+  transform: translateY(calc(var(--scroll, 0) * -13vh));
+  opacity: calc(0.7 - var(--scroll, 0) * 0.4);
+}
+
+/* 首页小节进场淡入：一次性、只动合成器属性，且尊重"减少动态"偏好 */
+@media (prefers-reduced-motion: no-preference) {
+  .reveal { opacity: 0; transform: translateY(16px); transition: opacity 0.6s ease, transform 0.6s ease; }
+  .reveal.is-seen { opacity: 1; transform: none; }
+}
+
 /* 顶栏下沿的滚动进度线 */
 .scroll-line {
   position: fixed; top: 0; left: 0; z-index: 61; height: 2px;
@@ -667,7 +714,8 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
   max-width: 260px;
 }
 .hud-left { top: 16px; left: 16px; }
-.hud-right { top: 16px; right: 16px; }
+/* 右缘让给视角/缩放那一列，回收面板往里挪一档 */
+.hud-right { top: 16px; right: 88px; }
 .hud-title {
   font-family: var(--sans); font-size: 11px; letter-spacing: 0.14em;
   color: var(--text-3); text-transform: uppercase; margin-bottom: 7px;
@@ -704,32 +752,37 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
 }
 .event-toast span { font-size: 13px; color: var(--text-2); }
 
+/* 右侧一列：视角按钮在上、缩放条在下，整列垂直居中 —— 视角与远近都归右手 */
+.right-rail {
+  position: absolute; right: 12px; top: 50%; transform: translateY(-50%);
+  z-index: 12; display: flex; flex-direction: column; align-items: center; gap: 8px;
+}
+/* 遥测曲线面板盖住画面右侧时，这一列让位 —— 看曲线的人不需要它 */
+.stage-wrap:has(.charts.is-on) .right-rail { opacity: 0; pointer-events: none; }
+
 .cam-bar {
-  position: absolute; left: 50%; transform: translateX(-50%); bottom: 202px;
-  z-index: 11; display: flex; gap: 6px; padding: 5px;
+  display: flex; flex-direction: column; gap: 3px; padding: 5px;
   background: rgba(4, 7, 15, 0.6); backdrop-filter: blur(12px);
-  border: 1px solid var(--line); border-radius: 999px; flex-wrap: wrap;
-  justify-content: center; max-width: calc(100% - 32px);
+  border: 1px solid var(--line); border-radius: 14px;
 }
 .cam-bar button {
   background: none; border: none; cursor: pointer; color: var(--text-3);
-  padding: 6px 14px; border-radius: 999px; font-size: 12.5px; transition: all 0.15s ease;
+  padding: 6px 12px; border-radius: 9px; font-size: 12.5px; transition: all 0.15s ease;
 }
 .cam-bar button:hover { color: var(--text); background: var(--surface); }
 .cam-bar button.is-on { color: #0a0d14; background: rgba(255, 255, 255, 0.88); font-weight: 600; }
 
-/* 画面右侧的竖直缩放条 —— 与滚轮 / 双指缩放双向同步 */
+/* 竖直缩放条 —— 与滚轮 / 双指缩放双向同步 */
 .zoom-rail {
-  position: absolute; right: 18px; top: 50%; transform: translateY(-50%);
-  z-index: 12; display: flex; flex-direction: column; align-items: center; gap: 8px;
-  padding: 12px 8px; border-radius: 999px;
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  padding: 10px 8px; border-radius: 999px;
   background: rgba(4, 7, 15, 0.55); backdrop-filter: blur(12px);
   border: 1px solid var(--line);
 }
 .zoom-cap { font-size: 13px; color: var(--text-3); line-height: 1; user-select: none; }
 .zoom-rail input[type="range"] {
   writing-mode: vertical-lr; direction: rtl;
-  width: 22px; height: 148px;
+  width: 22px; height: 128px;
 }
 .zoom-rail input[type="range"]::-webkit-slider-runnable-track {
   width: 4px; height: 100%;
@@ -878,13 +931,29 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
   font-family: var(--mono); color: var(--data); font-size: 15px; letter-spacing: 0.1em;
 }
 
+/* ── 矮视口 ──────────────────────────────────────────────────────────── */
+/* 右侧整列放不下（会顶进上方面板、底部时间轴）：视角按钮回到底部横排，
+   缩放条单独回到右缘居中 —— 这套布局在任何高度都不裁剪。 */
+@media (max-height: 720px) {
+  .right-rail { position: static; transform: none; }
+  .cam-bar {
+    position: absolute; left: 50%; transform: translateX(-50%); bottom: 210px;
+    flex-direction: row; border-radius: 999px; z-index: 12;
+  }
+  .cam-bar button { border-radius: 999px; }
+  .zoom-rail {
+    position: absolute; right: 12px; top: 50%; transform: translateY(-50%); z-index: 12;
+  }
+}
+
 /* ── 窄屏 ────────────────────────────────────────────────────────────── */
 
 @media (max-width: 720px) {
   .hud { font-size: 11px; padding: 10px 12px; max-width: 172px; }
   .hud-right { display: none; }
   .charts { width: calc(100vw - 32px); max-height: 40%; }
-  .panel-toggle, .cam-bar { bottom: 196px; }
+  .panel-toggle { bottom: 196px; }
+  .cam-bar { padding: 4px; }
   .cam-bar button { padding: 5px 10px; font-size: 11.5px; }
   .wf-row { grid-template-columns: 92px 1fr 76px; gap: 9px; }
   .wf-hint { margin-left: 100px; }

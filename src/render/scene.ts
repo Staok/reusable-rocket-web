@@ -20,9 +20,11 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 
 import { EARTH_RADIUS } from '../sim/constants';
 import { altitudeOf, ecefFromLatLon, enuFrame } from '../sim/geo';
-import { rotateZ, type Vec3 } from '../sim/vec3';
-import { sampleActive, type BodyFrame, type MissionSolution, type Track } from '../sim/mission';
-import { PAYLOAD_DRAG_AREA, thrustAt, type Vehicle } from '../sim/vehicle';
+import { normalize, rotateZ, type Vec3 } from '../sim/vec3';
+import {
+  sampleActive, sampleHeld, type BodyFrame, type MissionSolution, type Track,
+} from '../sim/mission';
+import { PAYLOAD_DRAG_AREA, engineOffsets, thrustAt, type Vehicle } from '../sim/vehicle';
 
 // 冷灰的科技感配色。大块的橙与蓝会压过画面本身，也不够严肃 ——
 // 标记点与场坪只用不同明度的灰白，靠亮度而不是色相区分。
@@ -38,8 +40,12 @@ const GROUND_COLOR = 0x212d21;
  * 再高就不划算了，剩下的近场误差交给场坪补片。
  */
 const EARTH_SEGMENTS = 256;
-/** 场坪周围地面补片的半径 [m]：切平面在此范围内与球面的偏差不到 0.4 m。 */
-const GROUND_APRON_RADIUS = 2000;
+/**
+ * 场坪周围地面补片的半径 [m]。取值要盖过近景机位的地平线（眼高 10 m 时约
+ * 11.3 km），否则补片边缘之外正对着多边形球面的塌陷带，看起来是一圈悬崖 ——
+ * "地面只有发射场那一小块"。切平面在 12 km 处高出球面约 11 m，近景不可见。
+ */
+const GROUND_APRON_RADIUS = 12_000;
 
 /** 发射工位的场坪半径 [m] —— 纯装饰，与物理判定用的着陆场半径无关。 */
 const LAUNCH_COMPLEX_RADIUS = 40;
@@ -132,19 +138,23 @@ function buildStage1(v: Vehicle): THREE.Group {
   bay.position.y = h * 0.032;
   g.add(bay);
 
-  // 喷管：中央一台 + 外圈 n−1 台，正是猎鹰 9 的八角形布局的简化
-  const nozzleGeom = new THREE.CylinderGeometry(r * 0.1, r * 0.17, h * 0.052, 12, 1, true);
+  // 喷管：布局与仪表盘的发动机圆点共用 engineOffsets（中央一台 + 外圈其余）。
+  // 台数少推力就集中，喷管按 1/√n 放大；单台时就是一只居中的大喷管。
+  const bell = r * Math.min(0.36, 0.7 / Math.sqrt(n));
+  const nozzleGeom = new THREE.CylinderGeometry(bell * 0.58, bell, h * 0.052, 12, 1, true);
   const nozzleMat = MAT.nozzle();
-  const ring = Math.max(0, n - 1);
-  for (let i = 0; i < n; i++) {
+  for (const [ox, oz] of engineOffsets(n)) {
     const nz = new THREE.Mesh(nozzleGeom, nozzleMat);
-    if (i === 0 && n > 1) nz.position.set(0, -h * 0.012, 0);
-    else {
-      const a = (2 * Math.PI * (i - (n > 1 ? 1 : 0))) / Math.max(1, ring);
-      nz.position.set(Math.cos(a) * r * 0.62, -h * 0.012, Math.sin(a) * r * 0.62);
-    }
+    nz.position.set(ox * r * 0.62, -h * 0.012, oz * r * 0.62);
     g.add(nz);
   }
+
+  // 电缆罩：贴着贮箱纵贯全箭的那条细棱，真箭上一眼就能认出来
+  const raceway = new THREE.Mesh(
+    new THREE.BoxGeometry(r * 0.07, h * 0.86, r * 0.045), MAT.dark(),
+  );
+  raceway.position.set(r * 1.0, h * 0.5, 0);
+  g.add(raceway);
 
   // 栅格舵：四片，收在级间段外侧
   const finGeom = new THREE.BoxGeometry(r * 0.1, r * 0.95, r * 0.62);
@@ -192,6 +202,21 @@ function buildStage2(v: Vehicle, withFairing: boolean): THREE.Group {
   );
   nozzle.position.y = -h * 0.145;
   g.add(nozzle);
+
+  // 电缆罩与四组姿控喷嘴 —— 上面级在轨要靠它们调姿
+  const raceway = new THREE.Mesh(
+    new THREE.BoxGeometry(r * 0.08, h * 0.9, r * 0.05), MAT.dark(),
+  );
+  raceway.position.set(r * 1.0, h * 0.48, 0);
+  g.add(raceway);
+  const rcsGeom = new THREE.BoxGeometry(r * 0.14, r * 0.1, r * 0.14);
+  const rcsMat = MAT.soot();
+  for (let i = 0; i < 4; i++) {
+    const a = (i * Math.PI) / 2 + Math.PI / 4;
+    const rcs = new THREE.Mesh(rcsGeom, rcsMat);
+    rcs.position.set(Math.cos(a) * r * 1.02, h * 0.9, Math.sin(a) * r * 1.02);
+    g.add(rcs);
+  }
 
   if (withFairing) {
     const fr = v.fairingDiameter / 2;
@@ -300,6 +325,9 @@ function terrainHeight(x: number, y: number, z: number): number {
   ) * 0.62;
 }
 
+/** 雪的颜色 —— 高山雪线与极地冰盖共用，两处不会各自漂移。 */
+const SNOW = new THREE.Color(0.72, 0.74, 0.76);
+
 /** 地形配色：深海 → 浅海 → 海滩 → 平原 → 高地 → 雪线。 */
 function terrainColor(h: number, out: THREE.Color): THREE.Color {
   if (h < -0.18) return out.setRGB(0.031, 0.086, 0.169);   // 深海
@@ -308,11 +336,90 @@ function terrainColor(h: number, out: THREE.Color): THREE.Color {
   if (h < 0.22) return out.setRGB(0.129, 0.176, 0.129);    // 平原
   if (h < 0.42) return out.setRGB(0.196, 0.188, 0.153);    // 丘陵
   if (h < 0.58) return out.setRGB(0.259, 0.243, 0.224);    // 高地
-  return out.setRGB(0.72, 0.74, 0.76);                     // 雪线
+  return out.copy(SNOW);                                   // 雪线
 }
+
+/** 某个地固位置脚下的地形高度。h < 0 是海 —— 着色、抬升、场坪材质共用这一约定。 */
+function terrainHeightAt(ecef: Vec3): number {
+  const [x, y, z] = normalize(ecef);
+  return terrainHeight(x, y, z);
+}
+const isOceanAt = (ecef: Vec3): boolean => terrainHeightAt(ecef) < 0;
 
 /** 陆地相对海平面的视觉抬升 [m]。真实起伏只有几公里，放大后才在轨道高度看得出来。 */
 const TERRAIN_RELIEF = 26_000;
+
+/** 固定种子的伪随机序列 —— 地面颗粒与云不该每次发射都换一张脸。 */
+function seededRandom(seed: number): () => number {
+  let s = seed || 1;
+  return () => {
+    s = (s * 16807) % 2147483647;
+    return s / 2147483647;
+  };
+}
+
+/**
+ * 地面补片的颗粒纹理：平铺的灰度噪点，打破十几公里纯色圆盘的塑料感。
+ * 内容是确定性的（固定种子），全模块共用一份，clearScene 会跳过它不释放。
+ */
+let groundTex: THREE.Texture | null = null;
+function groundTexture(): THREE.Texture {
+  if (groundTex) return groundTex;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 64;
+  const ctx = canvas.getContext('2d')!;
+  const img = ctx.createImageData(64, 64);
+  const rnd = seededRandom(7);
+  for (let i = 0; i < 64 * 64; i++) {
+    const v = 225 + rnd() * 30;
+    img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = v;
+    img.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  groundTex = new THREE.CanvasTexture(canvas);
+  groundTex.wrapS = groundTex.wrapT = THREE.RepeatWrapping;
+  groundTex.repeat.set(180, 180);
+  return groundTex;
+}
+
+/** 云层：程序化的稀疏云斑贴在半透明球壳上，给地球一眼可辨的"行星感"。 */
+function buildClouds(): THREE.Mesh {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, 512, 256);
+  const rnd = seededRandom(3);
+  for (let i = 0; i < 130; i++) {
+    // 中纬度多云、两极少云的粗略分布；每团云由一串软圆斑连成
+    const y = 128 + (rnd() + rnd() - 1) * 92;
+    let x = rnd() * 512;
+    const blobs = 3 + Math.floor(rnd() * 5);
+    for (let j = 0; j < blobs; j++) {
+      const r = 4 + rnd() * 11;
+      const grd = ctx.createRadialGradient(x, y, 0, x, y, r);
+      grd.addColorStop(0, 'rgba(255,255,255,0.5)');
+      grd.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = grd;
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+      x += r * (0.6 + rnd());
+    }
+  }
+  // Lambert 而非 Standard：整个地球盘面每帧要为这层壳多混合一遍，
+  // 平白的白云用不上 PBR；分段 64×32 —— 云只在远景可见，轮廓全靠贴图。
+  const mesh = new THREE.Mesh(
+    new THREE.SphereGeometry(EARTH_RADIUS * 1.005, 64, 32),
+    new THREE.MeshLambertMaterial({
+      color: 0xffffff, alphaMap: new THREE.CanvasTexture(canvas),
+      transparent: true, depthWrite: false,
+    }),
+  );
+  mesh.renderOrder = 1;
+  return mesh;
+}
 
 function buildEarth(): THREE.Group {
   const group = new THREE.Group();
@@ -323,6 +430,7 @@ function buildEarth(): THREE.Group {
   const pos = globe.attributes.position as THREE.BufferAttribute;
   const colors = new Float32Array(pos.count * 3);
   const c = new THREE.Color();
+  const snow = new THREE.Color(0.72, 0.74, 0.76);
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
     const y = pos.getY(i);
@@ -330,6 +438,11 @@ function buildEarth(): THREE.Group {
     const len = Math.hypot(x, y, z) || 1;
     const h = terrainHeight(x / len, y / len, z / len);
     terrainColor(h, c);
+    // 极地冰盖：纬度 55° 往上向雪色过渡（自转轴是 Z），浅海冻成冰架、深海留蓝
+    const sinLat = Math.abs(z / len);
+    if (sinLat > 0.82 && h > -0.18) {
+      c.lerp(snow, Math.min(1, (sinLat - 0.82) / 0.14) * 0.85);
+    }
     colors[i * 3] = c.r;
     colors[i * 3 + 1] = c.g;
     colors[i * 3 + 2] = c.b;
@@ -373,6 +486,8 @@ function buildEarth(): THREE.Group {
     new THREE.LineBasicMaterial({ color: 0x4b7fb5, transparent: true, opacity: 0.28 }),
   );
   group.add(grid);
+
+  group.add(buildClouds());
 
   // 大气辉光：菲涅耳边缘发光，背面渲染
   const glow = new THREE.Mesh(
@@ -425,21 +540,35 @@ function buildStars(): THREE.Points {
   );
 }
 
-/** 场坪：地面补片 + 圆盘 + 外圈标线，按真实半径建模。 */
-function buildPad(radius: number, color: number): THREE.Group {
+/**
+ * 场坪：地面补片 + 圆盘 + 外圈标线，按真实半径建模。
+ * apron：'land' 草地补片、'ocean' 海面补片（ASDS）、'none' 不建 ——
+ * 返场构型里发射场与着陆场只隔几百米，两块 12 km 的补片会整屏叠着画两遍。
+ */
+function buildPad(
+  radius: number, color: number, apron: 'land' | 'ocean' | 'none',
+): THREE.Group {
   const g = new THREE.Group();
 
   // 地球是多边形近似的球：EARTH_SEGMENTS 分段下，弦中点比真实半径低数百米。
   // 而场坪和飞行体都按**精确**半径摆放，于是它们会悬在"地面"上方 ——
   // 分段 96 时实测火箭在着陆那一刻离渲染出的地面 3~5 km，镜头里只剩黑色虚空。
-  // 在场坪周围铺一块切平面补片：两公里半径内它与真实球面的偏差不到 0.4 m。
-  const apron = new THREE.Mesh(
-    new THREE.CircleGeometry(GROUND_APRON_RADIUS, 64),
-    new THREE.MeshStandardMaterial({ color: GROUND_COLOR, roughness: 1, side: THREE.DoubleSide }),
-  );
-  apron.rotation.x = -Math.PI / 2;
-  apron.position.y = -0.5;
-  g.add(apron);
+  // 在场坪周围铺一块切平面补片，半径盖过近景地平线（见 GROUND_APRON_RADIUS）。
+  if (apron !== 'none') {
+    const patch = new THREE.Mesh(
+      new THREE.CircleGeometry(GROUND_APRON_RADIUS, 64),
+      apron === 'ocean'
+        ? new THREE.MeshStandardMaterial({
+          color: 0x0e253e, roughness: 0.55, metalness: 0.25, side: THREE.DoubleSide,
+        })
+        : new THREE.MeshStandardMaterial({
+          color: GROUND_COLOR, roughness: 1, side: THREE.DoubleSide, map: groundTexture(),
+        }),
+    );
+    patch.rotation.x = -Math.PI / 2;
+    patch.position.y = -0.5;
+    g.add(patch);
+  }
 
   const disc = new THREE.Mesh(
     new THREE.CircleGeometry(radius, 48),
@@ -533,11 +662,18 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
   const controls = new OrbitControls(camera, canvas);
   controls.enableDamping = true;
   controls.dampingFactor = 0.08;
-  controls.rotateSpeed = 0.55;
+  // 取负号让拖动"抓住场景"：往右拖，画面里的东西就往右转 ——
+  // 地图与触屏应用的直觉，而不是 OrbitControls 默认的"相机跟手"。
+  controls.rotateSpeed = -0.55;
   controls.zoomSpeed = 1.1;
   controls.enablePan = false;
 
-  scene.add(new THREE.AmbientLight(0xffffff, 0.34));
+  // 环境光压低到刚好让夜面不是纯黑；层次感交给半球光（天光冷、地光暖黑）。
+  // 半球光的冷暖分界轴就是它的 position 方向，load() 时对准发射场天顶 ——
+  // 默认的 +Y 在这里指向当地正东，冷暖会错成东西分界。
+  scene.add(new THREE.AmbientLight(0xffffff, 0.16));
+  const hemi = new THREE.HemisphereLight(0x8fa3c2, 0x11141a, 0.5);
+  scene.add(hemi);
 
   /**
    * 惯性系里静止的东西（恒星、太阳）挂在这里，整组按 −ω·t 转 ——
@@ -545,7 +681,6 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
    */
   const skyGroup = new THREE.Group();
   const sun = new THREE.DirectionalLight(0xfff3e0, 2.6);
-  sun.position.set(1, 0.42, 0.65).multiplyScalar(EARTH_RADIUS * 12);
   skyGroup.add(sun);
   skyGroup.add(buildStars());
   scene.add(skyGroup);
@@ -593,7 +728,9 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
         if (!(obj as THREE.Sprite).isSprite) mesh.geometry?.dispose();
         const material = mesh.material;
         for (const m of Array.isArray(material) ? material : material ? [material] : []) {
-          (m as THREE.MeshBasicMaterial).map?.dispose();
+          // 地面颗粒纹理是模块级共享的，放过它 —— 释放后下一次发射会引用死纹理
+          const map = (m as THREE.MeshBasicMaterial).map;
+          if (map && map !== groundTex) map.dispose();
           m.dispose();
         }
       });
@@ -622,6 +759,9 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
       }),
     );
     mesh.rotation.x = Math.PI; // 锥尖朝下（沿箭体 −Y）
+    // 画在云层（renderOrder 1）之后：两者都不写深度，按序混合 ——
+    // 否则再入点火的尾焰会被几十公里外的云斑"盖住"
+    mesh.renderOrder = 2;
     mesh.userData.radius = radius;
     mesh.userData.maxThrust = maxThrust;
     return mesh;
@@ -634,17 +774,34 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     lastFocusKey = '';
     const v = next.vehicle;
 
-    // 地面设施
-    const launch = track(buildPad(LAUNCH_COMPLEX_RADIUS, 0x9aa6b8), world);
-    placeOnSurface(launch, next.launchSiteEcef);
-
-    const pad1 = track(buildPad(v.guidance.padRadius, COLOR_BOOSTER), world);
-    placeOnSurface(pad1, next.padS1Ecef);
-
-    if (next.padS2Ecef) {
-      const pad2 = track(buildPad(v.guidance.padRadius, COLOR_VEHICLE), world);
-      placeOnSurface(pad2, next.padS2Ecef);
+    // 太阳按发射场摆成"当地上午"：偏东、仰角约 40°。
+    // 拍脑袋的固定方向会让发射场落在夜面 —— 整颗地球在画面里就是一团黑，
+    // 拉远后看起来像"地面消失了"。放在上午是因为天空随任务推进往西转
+    //（77 分钟约 19°），从上午出发只会转向正午，发射场全程都在昼面。
+    {
+      const { east, north, up } = enuFrame(next.launchSiteEcef);
+      const dir = toVec(up).multiplyScalar(0.64)
+        .addScaledVector(toVec(east), 0.68)
+        .addScaledVector(toVec(north), -0.35)
+        .normalize();
+      sun.position.copy(dir.multiplyScalar(EARTH_RADIUS * 12));
+      hemi.position.copy(toVec(up));
     }
+
+    // 地面设施。补片是海是陆跟着脚下的程序化地形走；
+    // 落在已有补片覆盖范围内的场坪不再重复铺 —— 返场时两场只隔几百米。
+    const apronCenters: Vec3[] = [];
+    const padAt = (site: Vec3, radius: number, color: number) => {
+      const covered = apronCenters.some((c) =>
+        Math.hypot(c[0] - site[0], c[1] - site[1], c[2] - site[2]) < GROUND_APRON_RADIUS * 0.6);
+      if (!covered) apronCenters.push(site);
+      const apron = covered ? 'none' : isOceanAt(site) ? 'ocean' : 'land';
+      const pad = track(buildPad(radius, color, apron), world);
+      placeOnSurface(pad, site);
+    };
+    padAt(next.launchSiteEcef, LAUNCH_COMPLEX_RADIUS, 0x9aa6b8);
+    padAt(next.padS1Ecef, v.guidance.padRadius, COLOR_BOOSTER);
+    if (next.padS2Ecef) padAt(next.padS2Ecef, v.guidance.padRadius, COLOR_VEHICLE);
 
     // 飞行体
     // 整流罩质量为 0 时相位机根本不会发抛罩事件，模型上也就不该长这个锥头
@@ -670,6 +827,13 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
 
     // 荷载的可见尺寸取自仿真里给它的迎风面积，两边说的是同一个东西
     payloadMesh = track(buildPayload(), world);
+
+    focusSizes = {
+      stack: v.totalHeight,
+      booster: v.stage1.height,
+      upper: v.stage2.height + (v.fairingMass > 0 ? v.fairingHeight : 0),
+      payload: Math.sqrt(PAYLOAD_DRAG_AREA) * 3,
+    };
 
     for (const [key, color] of [
       ['stack', COLOR_VEHICLE], ['booster', COLOR_BOOSTER],
@@ -719,27 +883,41 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     obj.quaternion.setFromUnitVectors(MODEL_AXIS, axis.normalize());
   }
 
-  /** 摆放一个飞行体（含标记点与尾焰）。此刻不存在则整组隐藏。 */
+  /**
+   * 摆放一个飞行体（含标记点与尾焰）。
+   * holdAtEnd：轨迹结束后停在最后一帧（sampleHeld）—— 着陆的一级要一直
+   * 立在场坪上，而不是在触地那一刻凭空消失。stack 不停帧：它分裂成了两截。
+   */
   function place(
     mesh: THREE.Object3D | null, key: string, t: number, source: Track,
-    plumeMesh?: THREE.Mesh | null,
+    plumeMesh?: THREE.Mesh | null, holdAtEnd = false,
   ): void {
     const spriteMarker = markers.get(key);
     if (!mesh) return;
-    const f = sampleActive(source, t);
-    mesh.visible = f !== null;
-    if (spriteMarker) spriteMarker.visible = f !== null;
-    if (!f) return;
+    let s: { f: BodyFrame; tf: number; held: boolean } | null;
+    if (holdAtEnd) s = sampleHeld(source, t);
+    else {
+      const f = sampleActive(source, t);
+      s = f && { f, tf: t, held: false };
+    }
+    mesh.visible = s !== null;
+    if (spriteMarker) spriteMarker.visible = s !== null;
+    if (!s) return;
 
-    const p = toWorld(f.pos, t);
+    // 停帧后整套位姿都不再变化，摆一次就够了
+    if (s.held && mesh.userData.heldTf === s.tf) return;
+    mesh.userData.heldTf = s.held ? s.tf : undefined;
+
+    const p = toWorld(s.f.pos, s.tf);
     mesh.position.set(p[0], p[1], p[2]);
-    orient(mesh, toWorld(f.dir, t), mesh.position);
+    orient(mesh, toWorld(s.f.dir, s.tf), mesh.position);
     spriteMarker?.position.copy(mesh.position);
     if (plumeMesh) {
       // 尾焰长度要按**实际推力**画，而不是油门开度：上升段点 9 台、再入点 3 台、
-      // 着陆只点 1 台，三者油门都可能是 1.0，但推力差着九倍。
+      // 着陆只点 1 台，三者油门都可能是 1.0，但推力差着九倍。停帧后一律熄灭。
       const maxThrust = plumeMesh.userData.maxThrust as number;
-      const frac = maxThrust > 0 ? Math.min(1, f.thrust / maxThrust) : f.throttle;
+      const frac = s.held ? 0
+        : maxThrust > 0 ? Math.min(1, s.f.thrust / maxThrust) : s.f.throttle;
       plumeMesh.visible = frac > 0.01;
       const scale = 0.35 + frac * 1.3;
       const radius = plumeMesh.userData.radius as number;
@@ -750,32 +928,38 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
   }
 
   /**
-   * 跟随对象。两个视角讲的都是"同一个东西的完整故事"：
+   * 跟随对象。每个视角都是"同一个东西的完整故事"：
    *  · 一级：分离前看整枚火箭，分离后看返场的那一级；
-   *  · 荷载：部署前看上面级，部署后看荷载本身。
-   * 轨迹结束后停在最后一帧，而不是把镜头甩走 —— 一级在触地那一刻轨迹就结束，
-   * 若此时切走，全片最精彩的一幕正好被切掉。
+   *  · 二级：分离前看整枚火箭，分离后看上面级；
+   *  · 荷载：部署前看它当时坐在哪（整箭 → 上面级），部署后看荷载本身。
+   *
+   * 两条规则保证"全程不丢"：
+   *  · 中途换乘的目标（stack）只在其轨迹**活跃时**跟随（live）—— 它结束
+   *    就该切走，否则镜头会永远钉在分离点上；
+   *  · 终点目标轨迹结束后**停在最后一帧**（held，见 sampleHeld）。
+   * 上升段中途失败时目标轨迹可能从未出现，一律兜底到 stack 的停帧。
    */
-  function followed(t: number): { key: string; f: BodyFrame; size: number } | null {
+  interface Focus { key: string; f: BodyFrame; size: number; tf: number }
+  /** 各跟随目标的画面尺寸 [m]，load() 时按当次构型算好。 */
+  let focusSizes: Record<string, number> = {};
+  const live = (key: string, tr: Track, t: number): Focus | null => {
+    const f = sampleActive(tr, t);
+    return f && { key, f, size: focusSizes[key], tf: t };
+  };
+  const held = (key: string, tr: Track, t: number): Focus | null => {
+    const s = sampleHeld(tr, t);
+    return s && { key, f: s.f, size: focusSizes[key], tf: s.tf };
+  };
+  function followed(t: number): Focus | null {
     if (!sol) return null;
-    const v = sol.vehicle;
-    const sizes: Record<string, number> = {
-      stack: v.totalHeight,
-      booster: v.stage1.height,
-      upper: v.stage2.height + (v.fairingMass > 0 ? v.fairingHeight : 0),
-      payload: Math.sqrt(PAYLOAD_DRAG_AREA) * 3,
-    };
-    const pick = (key: string, tr: Track) => {
-      const f = sampleActive(tr, t);
-      if (f) return { key, f, size: sizes[key] };
-      const n = tr.times.length;
-      return n > 0 && t >= tr.times[n - 1]
-        ? { key, f: tr.frames[n - 1], size: sizes[key] } : null;
-    };
-    const stack = () => pick('stack', sol!.stack);
-    if (target === 'booster') return stack() ?? pick('booster', sol.booster);
-    if (target === 'upper') return stack() ?? pick('upper', sol.upper);
-    return stack() ?? pick('upper', sol.upper) ?? pick('payload', sol.payload);
+    if (target === 'booster' || target === 'upper') {
+      const tr = target === 'booster' ? sol.booster : sol.upper;
+      return live('stack', sol.stack, t) ?? held(target, tr, t)
+        ?? held('stack', sol.stack, t);
+    }
+    return held('payload', sol.payload, t) ?? live('upper', sol.upper, t)
+      ?? live('stack', sol.stack, t) ?? held('upper', sol.upper, t)
+      ?? held('stack', sol.stack, t);
   }
 
   /**
@@ -827,9 +1011,9 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     skyGroup.rotation.z = -sol.omega * t;
 
     place(stackMesh, 'stack', t, sol.stack, plume);
-    place(boosterMesh, 'booster', t, sol.booster, boosterPlume);
-    place(upperMesh, 'upper', t, sol.upper, upperPlume);
-    place(payloadMesh, 'payload', t, sol.payload);
+    place(boosterMesh, 'booster', t, sol.booster, boosterPlume, true);
+    place(upperMesh, 'upper', t, sol.upper, upperPlume, true);
+    place(payloadMesh, 'payload', t, sol.payload, null, true);
     if (fairingMesh) fairingMesh.visible = t < fairingJettisonTime;
 
     for (const trail of trails) {
@@ -840,14 +1024,14 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
 
     const chosen = target === 'globe' ? null : followed(t);
     if (chosen) {
-      const shot = frameShot(chosen.f, t, chosen.size);
+      const shot = frameShot(chosen.f, chosen.tf, chosen.size);
       controls.target.copy(shot.look);
       // 最近拉到目标占半个画面；最远拉到能把一级回收的整条弹道装进画面
       controls.minDistance = chosen.size
         / (NEAREST_SCREEN_FRACTION * FRAME_HEIGHT_PER_DISTANCE);
       controls.maxDistance = recoveryExtent;
       if (needsReframe || chosen.key !== lastFocusKey) {
-        camera.up.copy(toVec(enuFrame(toWorld(chosen.f.pos, t)).up));
+        camera.up.copy(toVec(enuFrame(toWorld(chosen.f.pos, chosen.tf)).up));
         camera.position.copy(shot.eye);
         needsReframe = false;
         lastFocusKey = chosen.key;

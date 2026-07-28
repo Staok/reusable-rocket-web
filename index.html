@@ -11,6 +11,8 @@
 
 <!-- 固定在视口后面的背景层：随滚动进度变化，见 styles.css 的 .page-bg -->
 <div class="page-bg" aria-hidden="true"></div>
+<!-- 地球边缘弧线单独一层：只动 transform / opacity，滚动不触发重绘 -->
+<div class="page-limb" aria-hidden="true"></div>
 <div class="scroll-line" aria-hidden="true"></div>
 
 <header class="topbar">
@@ -38,7 +40,7 @@
       </div>
       <div class="hero-inner">
         <p class="eyebrow">两级入轨 · 一级回收 · 全程可解算</p>
-        <h1>把一枚火箭<br />送上轨道，再让它回来。</h1>
+        <h1>把一枚火箭送上轨道，再让它回来。</h1>
         <p class="lede">
           一级点火一分钟后穿过最大动压，两分钟后关机分离，随即掉头准备返场；
           二级继续把有效载荷推向几百公里外的圆轨道。
@@ -401,8 +403,8 @@
                 ISO 2533 与 ICAO 标准大气在 32 km 以下与它逐位相同，至今未被取代。
                 比它新的 NRLMSISE-00 / NRLMSIS 2.0 / JB2008 是<b>热层模型</b>，
                 服务对象是几百公里高度上的卫星阻力衰减，需要输入太阳 F10.7 流量与
-                地磁 Ap 指数，在 86 km 以下反而不如它准。本模拟 99% 的气动作用发生在
-                30 km 以下，换过去只会引入两个本模型没有的输入量。
+                地磁 Ap 指数，在 86 km 以下反而不如它准。
+                本模拟 99% 的气动作用发生在 30 km 以下，换过去只会引入两个本模型没有的输入量。
               </li>
             </ul>
           </div>
@@ -451,13 +453,15 @@
 
       <div class="event-toast" id="event-toast"></div>
 
-      <div class="cam-bar" id="cam-bar"></div>
-
-      <div class="zoom-rail" aria-hidden="false">
-        <span class="zoom-cap">＋</span>
-        <input type="range" id="zoom-slider" min="0" max="100" value="70"
-               aria-label="画面缩放" orient="vertical" />
-        <span class="zoom-cap">－</span>
+      <!-- 右侧一列：上面是视角按钮，下面是缩放条 —— 视角与远近都归右手边 -->
+      <div class="right-rail">
+        <div class="cam-bar" id="cam-bar"></div>
+        <div class="zoom-rail" aria-hidden="false">
+          <span class="zoom-cap">＋</span>
+          <input type="range" id="zoom-slider" min="0" max="100" value="70"
+                 aria-label="画面缩放" orient="vertical" />
+          <span class="zoom-cap">－</span>
+        </div>
       </div>
 
       <button class="panel-toggle" id="charts-toggle" title="遥测曲线">遥测</button>

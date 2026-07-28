@@ -198,6 +198,20 @@ export function thrustAt(stage: Stage, altitude: number, engines = stage.engineC
     - (stage.thrustVacPerEngine - stage.thrustSLPerEngine) * pr);
 }
 
+/**
+ * 发动机布局的单位偏移：第一台居中，其余均布在单位圆上（自正上方起）。
+ * 三维喷管群与仪表盘的发动机圆点共用这一份，两边永远长得一样。
+ */
+export function engineOffsets(n: number): Array<[number, number]> {
+  if (n <= 0) return [];
+  const offsets: Array<[number, number]> = [[0, 0]];
+  for (let i = 1; i < n; i++) {
+    const a = (2 * Math.PI * (i - 1)) / (n - 1) - Math.PI / 2;
+    offsets.push([Math.cos(a), Math.sin(a)]);
+  }
+  return offsets;
+}
+
 /** 背压修正后的比冲 [s]。 */
 export function ispAt(stage: Stage, altitude: number): number {
   const pr = pressureRatio(altitude);

@@ -37,12 +37,19 @@ export interface Stage {
   propellantAscent: number;
   /** 上升前锁定的回收推进剂 [kg] */
   propellantRecovery: number;
-  /** 全部发动机的海平面/真空推力 [N] */
-  thrustSL: number;
-  thrustVac: number;
-  /** 着陆时点火台数对应的推力 [N] */
-  landingThrustSL: number;
-  landingThrustVac: number;
+  /** 发动机总台数 */
+  engineCount: number;
+  /**
+   * **单台**发动机的海平面/真空推力 [N]。
+   * 推力永远是"台数 × 单台推力"，点几台由受力模型逐段指定 ——
+   * 上升点全部、再入减速点几台、着陆只点一台，都是同一个公式。
+   */
+  thrustSLPerEngine: number;
+  thrustVacPerEngine: number;
+  /** 着陆点火（landing burn）台数 */
+  landingEngines: number;
+  /** 再入减速点火（entry burn）台数 */
+  entryEngines: number;
   ispSL: number;
   ispVac: number;
   /** 归一化节流下限 0..1 */
@@ -98,19 +105,20 @@ function stageHeight(propellantMass: number, diameter: number): number {
 export function buildVehicle(p: Params): Vehicle {
   const s1Prop = p.s1PropellantMass * 1000;
   const s1Recovery = s1Prop * (p.s1RecoveryPropellant / 100);
-  const s1ThrustSL = p.s1EngineCount * p.s1ThrustPerEngine * 1000;
-  const s1ThrustVac = s1ThrustSL * (p.s1IspVac / p.s1IspSL);
-  const landingFraction = Math.min(p.s1LandingEngines, p.s1EngineCount) / p.s1EngineCount;
+  const s1ThrustSL = p.s1ThrustPerEngine * 1000;
 
   const stage1: Stage = {
     dryMass: p.s1DryMass * 1000,
     propellantTotal: s1Prop,
     propellantAscent: s1Prop - s1Recovery,
     propellantRecovery: s1Recovery,
-    thrustSL: s1ThrustSL,
-    thrustVac: s1ThrustVac,
-    landingThrustSL: s1ThrustSL * landingFraction,
-    landingThrustVac: s1ThrustVac * landingFraction,
+    engineCount: p.s1EngineCount,
+    thrustSLPerEngine: s1ThrustSL,
+    // 质量流量固定时推力与比冲成正比，故真空推力由比冲比推出而非独立取值 ——
+    // 这样 ṁ = F/(Isp·g₀) 在两个工况下自洽，不会出现"推力与比冲各说各话"。
+    thrustVacPerEngine: s1ThrustSL * (p.s1IspVac / p.s1IspSL),
+    landingEngines: Math.min(p.s1LandingEngines, p.s1EngineCount),
+    entryEngines: Math.min(p.s1EntryEngines, p.s1EngineCount),
     ispSL: p.s1IspSL,
     ispVac: p.s1IspVac,
     throttleMin: p.s1ThrottleMin / 100,
@@ -129,10 +137,11 @@ export function buildVehicle(p: Params): Vehicle {
     propellantTotal: s2Prop,
     propellantAscent: s2Prop - s2Recovery,
     propellantRecovery: s2Recovery,
-    thrustSL: s2ThrustVac * VAC_NOZZLE_SL_THRUST,
-    thrustVac: s2ThrustVac,
-    landingThrustSL: s2ThrustVac * VAC_NOZZLE_SL_THRUST,
-    landingThrustVac: s2ThrustVac,
+    engineCount: 1,
+    thrustSLPerEngine: s2ThrustVac * VAC_NOZZLE_SL_THRUST,
+    thrustVacPerEngine: s2ThrustVac,
+    landingEngines: 1,
+    entryEngines: 1,
     ispSL: p.s2IspVac * VAC_NOZZLE_SL_ISP,
     ispVac: p.s2IspVac,
     throttleMin: p.s2ThrottleMin / 100,
@@ -158,7 +167,7 @@ export function buildVehicle(p: Params): Vehicle {
     fairingDiameter,
     fairingHeight,
     glow,
-    liftoffTWR: stage1.thrustSL / (glow * G0),
+    liftoffTWR: thrustAt(stage1, 0) / (glow * G0),
     totalHeight: stage1.height + stage2.height + fairingHeight,
     guidance: {
       verticalRiseAlt: p.verticalRiseAlt,
@@ -177,12 +186,16 @@ export function buildVehicle(p: Params): Vehicle {
   };
 }
 
-/** 背压修正后的推力 [N]。landing=true 时只算着陆点火的那几台。 */
-export function thrustAt(stage: Stage, altitude: number, landing = false): number {
+/**
+ * 背压修正后的推力 [N]。默认点全部发动机，传 engines 可只点其中几台。
+ *
+ * 火箭发动机的推力随环境压强线性变化（F = ṁ·v_e + A_e·(p_e − p_a)），
+ * 因此海平面值与真空值之间按压强比插值即可。
+ */
+export function thrustAt(stage: Stage, altitude: number, engines = stage.engineCount): number {
   const pr = pressureRatio(altitude);
-  const sl = landing ? stage.landingThrustSL : stage.thrustSL;
-  const vac = landing ? stage.landingThrustVac : stage.thrustVac;
-  return vac - (vac - sl) * pr;
+  return engines * (stage.thrustVacPerEngine
+    - (stage.thrustVacPerEngine - stage.thrustSLPerEngine) * pr);
 }
 
 /** 背压修正后的比冲 [s]。 */

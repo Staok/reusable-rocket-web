@@ -30,8 +30,8 @@ export interface BodyState {
 export interface BodyForces {
   /** 发动机所属的级；null 表示无动力体（荷载、整流罩） */
   stage: Stage | null;
-  /** 是否只点着陆用的少数几台发动机 */
-  landingEngines: boolean;
+  /** 本段点火的发动机台数：上升点全部、再入减速点几台、着陆只点一台 */
+  engines: number;
   dragArea: number;
   dragCd: number;
   /** 地球自转角速度 [rad/s]，用于求相对大气的速度；0 表示大气静止 */
@@ -93,7 +93,7 @@ function derivative(s: BodyState, f: BodyForces, c: Control): Deriv {
   let dMass = 0;
 
   if (f.stage && c.throttle > 0 && s.propellant > 0 && s.mass > 0) {
-    const thrust = thrustAt(f.stage, alt, f.landingEngines) * c.throttle;
+    const thrust = thrustAt(f.stage, alt, f.engines) * c.throttle;
     acc = lincomb(acc, 1, c.dir, thrust / s.mass);
     dMass = -thrust / exhaustVelocity(ispAt(f.stage, alt));
   }
@@ -147,7 +147,7 @@ export function throttleForBurn(
 ): number {
   if (!f.stage || requested <= 0 || s.propellant <= 0) return 0;
   const alt = altitudeOf(s.pos);
-  const mdot = (thrustAt(f.stage, alt, f.landingEngines) * requested)
+  const mdot = (thrustAt(f.stage, alt, f.engines) * requested)
     / exhaustVelocity(ispAt(f.stage, alt));
   if (mdot <= 0) return 0;
   const needed = mdot * dt;

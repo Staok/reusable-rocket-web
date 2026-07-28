@@ -191,7 +191,7 @@ export function landingControl(
 ): Control {
   const { up } = enuFrame(body.pos);
   const alt = altitudeOf(body.pos);
-  const maxAccel = body.mass > 0 ? thrustAt(stage, alt, true) / body.mass : 0;
+  const maxAccel = body.mass > 0 ? thrustAt(stage, alt, stage.landingEngines) / body.mass : 0;
   if (maxAccel <= 0 || body.propellant <= 0) return { throttle: 0, dir: up };
 
   const gLocal = norm(gravityAccel(body.pos));
@@ -242,7 +242,15 @@ export function landingControl(
     vTarget = Math.max(vTarget, -alt / Math.max(2, Math.min(MAX_HOVER_WAIT, settle)));
   }
 
-  const aVert = gLocal + (braking ? aNet : 0) + VERTICAL_GAIN * (vTarget - vUp);
+  // 前馈只在"确实落得不比剖面慢"时投入。
+  // 若无条件加上 aNet，控制律 aVert = g + aNet + K·(vTarget − vUp) 会在
+  //   vUp = vTarget + aNet/K
+  // 处出现一个**稳定平衡点**，而这个速度是正的 —— 箭体推力恰好等于重力，
+  // 停在几十米高处缓慢上升，一直烧到推进剂耗尽再自由落体砸下去。
+  // 落在剖面上方时正确的动作是收油门让它掉回剖面，这也正是真实"悬停杀速"的样子：
+  // 宁可迟一点点火，也绝不提前把速度杀到零。
+  const aVert = gLocal + (braking && vUp <= vTarget ? aNet : 0)
+    + VERTICAL_GAIN * (vTarget - vUp);
   if (aVert <= 0) return { throttle: 0, dir: up };
 
   // —— 横向通道：零脱靶量（ZEM/ZEV）制导 a = 6·e/t² − 4·v/t ——

@@ -12,7 +12,7 @@
 import { EARTH_ANGULAR_VELOCITY, EARTH_RADIUS, G0 } from './constants';
 import { circularVelocity } from './geo';
 import { BRAKING_THROTTLE, terminalDescentSpeed } from './guidance';
-import { isRTLS, type Vehicle } from './vehicle';
+import { isRTLS, thrustAt, type Vehicle } from './vehicle';
 
 /** 着陆点火时刻箭体仍带着多少比例的回收推进剂 —— 用于估算那一刻的质量。 */
 const LANDING_MASS_FRACTION = 0.35;
@@ -135,7 +135,7 @@ export function computeBudget(v: Vehicle): Budget {
   // 若在这里另写一份常量，用户拖动 s1Diameter 会改变实际着陆却不改变预检结论。
   const landingMass = s1.dryMass + s1.propellantRecovery * LANDING_MASS_FRACTION;
   const landingNetAccel = Math.max(
-    0.5, (BRAKING_THROTTLE * s1.landingThrustSL) / landingMass - G0,
+    0.5, (BRAKING_THROTTLE * thrustAt(s1, 0, s1.landingEngines)) / landingMass - G0,
   );
   const landing = terminalDescentSpeed(landingMass, s1) * (1 + G0 / landingNetAccel);
 
@@ -154,7 +154,7 @@ export function computeBudget(v: Vehicle): Budget {
 
   const kms = (x: number) => `${x >= 0 ? '+' : ''}${(x / 1000).toFixed(2)} km/s`;
   const twr = v.liftoffTWR;
-  const landingTWR = s1.landingThrustSL / (landingMass * G0);
+  const landingTWR = thrustAt(s1, 0, s1.landingEngines) / (landingMass * G0);
   const minTWR = landingTWR * s1.throttleMin;
 
   const checks: Check[] = [

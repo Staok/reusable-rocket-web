@@ -225,7 +225,7 @@ interface PropagateResult {
 function makeFrame(b: BodyState, c: Control, f: BodyForces): BodyFrame {
   const alt = altitudeOf(b.pos);
   const thrust = f.stage && c.throttle > 0
-    ? thrustAt(f.stage, alt, f.landingEngines) * c.throttle
+    ? thrustAt(f.stage, alt, f.engines) * c.throttle
     : 0;
   return {
     pos: clone(b.pos),
@@ -289,16 +289,17 @@ function propagate(start: BodyState, t0: number, opt: PropagateOptions): Propaga
 }
 
 const ascentForces = (stage: Stage, omega: number): BodyForces => ({
-  stage, landingEngines: false, dragArea: stage.dragArea, dragCd: stage.dragCd, omega,
+  stage, engines: stage.engineCount, dragArea: stage.dragArea, dragCd: stage.dragCd, omega,
 });
 
 const inertForces = (omega: number): BodyForces => ({
-  stage: null, landingEngines: false,
+  stage: null, engines: 0,
   dragArea: PAYLOAD_DRAG_AREA, dragCd: PAYLOAD_DRAG_CD, omega,
 });
 
-const recoveryForces = (stage: Stage, omega: number, landingEngines: boolean): BodyForces => ({
-  stage, landingEngines, dragArea: stage.dragArea, dragCd: RETRO_DRAG_CD, omega,
+/** 回收段：箭体尾部朝前，用钝体阻力系数；engines 指明这一段点几台。 */
+const recoveryForces = (stage: Stage, omega: number, engines: number): BodyForces => ({
+  stage, engines, dragArea: stage.dragArea, dragCd: RETRO_DRAG_CD, omega,
 });
 
 // ── 上升段 ─────────────────────────────────────────────────────────────────
@@ -320,9 +321,10 @@ interface AscentOutcome {
 function padHold(start: BodyState, stage: Stage, floorPropellant: number) {
   let body = start;
   let t = 0;
-  const mdot = stage.thrustSL / (stage.ispSL * G0);
+  const thrust = thrustAt(stage, 0);
+  const mdot = thrust / (stage.ispSL * G0);
   const weight = () => body.mass * norm(gravityAccel(body.pos));
-  while (stage.thrustSL <= weight() && body.propellant > floorPropellant && t < 900) {
+  while (thrust <= weight() && body.propellant > floorPropellant && t < 900) {
     const burn = Math.min(mdot * 0.25, body.propellant - floorPropellant);
     body = { ...body, mass: body.mass - burn, propellant: body.propellant - burn };
     t += 0.25;
@@ -377,7 +379,7 @@ function solveAscent(
   }
   events.push({
     t: hold.t, key: 'liftoff', label: '点火 · 起飞',
-    detail: `推重比 ${(v.stage1.thrustSL / (hold.body.mass * G0)).toFixed(2)}`,
+    detail: `推重比 ${(thrustAt(v.stage1, 0) / (hold.body.mass * G0)).toFixed(2)}`,
   });
 
   // —— 一级动力飞行，烧到回收预留线为止 ——
@@ -606,8 +608,12 @@ function runDescent(
   input: DescentInput, g: GuidanceConfig, opt: DescentOptions,
 ): { body: BodyState; t: number; timedOut: boolean } {
   const { stage, padEcef, omega } = input;
-  const coastForces = recoveryForces(stage, omega, false);
-  const landForces = recoveryForces(stage, omega, true);
+  // 三段点火各有各的台数：反推掉头要大推力（全部），再入减速点几台，着陆只点一台。
+  // 真实猎鹰 9 正是这样作业的 —— 若再入也点满 9 台，每秒会烧掉 2.5 t 推进剂，
+  // 预留比例改动 1% 还不够这段点火烧 2 秒，回收成败就会呈现出不连续的跳变。
+  const boostForces = recoveryForces(stage, omega, stage.engineCount);
+  const entryForces = recoveryForces(stage, omega, stage.entryEngines);
+  const landForces = recoveryForces(stage, omega, stage.landingEngines);
   const track = opt.rec?.track;
   const events = opt.rec?.events;
   let body = input.start;
@@ -616,7 +622,7 @@ function runDescent(
   // —— 反推点火：推力保持水平逆行，纵向弹道基本不受扰动 ——
   if (input.boostbackDuration > 0.1) {
     const r = propagate(body, t, {
-      forces: coastForces,
+      forces: boostForces,
       control: (b) => ({ throttle: 1, dir: retrogradeHorizontal(b.pos, b.vel) }),
       stop: (b, tt) => {
         if (tt >= input.t0 + input.boostbackDuration) return 'done';
@@ -636,7 +642,7 @@ function runDescent(
 
   // —— 逆行滑行至再入窗口 ——
   const toReentry = propagate(body, t, {
-    forces: coastForces,
+    forces: entryForces,
     control: (b) => ({ throttle: 0, dir: retrogradeDirection(b.pos, b.vel, omega) }),
     stop: (b) => {
       const alt = altitudeOf(b.pos);
@@ -655,7 +661,7 @@ function runDescent(
   const reentryStart = t;
   const propellantBefore = body.propellant;
   const reentry = propagate(body, t, {
-    forces: coastForces,
+    forces: entryForces,
     control: (b) => ({
       throttle: reentryBurnThrottle(
         norm(airRelativeVelocity(b.pos, b.vel, omega)), altitudeOf(b.pos), stage,
@@ -676,13 +682,24 @@ function runDescent(
   t = reentry.t;
 
   // —— 自由下降 + 悬停杀速着陆（点火时机由速度剖面自动决定）——
+  //
+  // 着陆点火是**一次连续燃烧**：真实火箭点着了就必须一直烧到触地，中途熄火再复燃
+  // 既没有那么多点火剂，姿态也扛不住。若允许来回熄火，制导律会用"脉冲悬停"变相
+  // 突破节流下限 —— 于是"着陆点火台数太多、节流不下去就停不住"这条真实约束会凭空消失。
   const descentStart = t;
+  let ignited = false;
   const descent = propagate(body, t, {
     forces: landForces,
     control: (b, tt) => {
       const padAt = ecefToEci(padEcef, tt, omega);
       const c = landingControl(b, padAt, stage, g, omega, opt.lateral);
-      return c.throttle > 0 ? c : { throttle: 0, dir: retrogradeDirection(b.pos, b.vel, omega) };
+      if (c.throttle > 0) {
+        ignited = true;
+        return c;
+      }
+      // 已点火却被要求关机：只能收到节流下限，收不下去就只好推着箭体往上飘
+      if (ignited && b.propellant > 0) return { throttle: stage.throttleMin, dir: c.dir };
+      return { throttle: 0, dir: retrogradeDirection(b.pos, b.vel, omega) };
     },
     stop: (b) => (altitudeOf(b.pos) <= 0 ? 'ground' : null),
     maxDuration: 1200,
@@ -756,7 +773,7 @@ function solveBoostbackDuration(
 /** 反推最多能用多少推进剂：留一半给再入与着陆。 */
 function boostbackBudget(body: BodyState, stage: Stage): number {
   const usable = body.propellant * 0.55;
-  const mdot = thrustAt(stage, altitudeOf(body.pos), false) / exhaustVelocity(stage.ispVac);
+  const mdot = thrustAt(stage, altitudeOf(body.pos)) / exhaustVelocity(stage.ispVac);
   return mdot > 0 ? usable / mdot : 0;
 }
 
@@ -818,7 +835,7 @@ function solveStage2Recovery(
   track: Track, events: MissionEvent[],
 ): { report: LandingReport; padEcef: Vec3 } {
   const stage = vehicle.stage2;
-  const coastForces = recoveryForces(stage, omega, false);
+  const coastForces = recoveryForces(stage, omega, stage.engineCount);
 
   // 在轨滑行拉开与荷载的距离
   let r = propagate(start, t0, {
@@ -921,7 +938,7 @@ export function solveMission(vehicle: Vehicle): MissionSolution {
     } else {
       // 不回收：让二级在轨滑行，保证时间轴上仍能看到它
       propagate(deploy.body, deploy.t, {
-        forces: recoveryForces(vehicle.stage2, omega, false),
+        forces: recoveryForces(vehicle.stage2, omega, vehicle.stage2.engineCount),
         control: () => COAST,
         stop: (b) => (altitudeOf(b.pos) <= 0 ? 'ground' : null),
         maxDuration: 2500,

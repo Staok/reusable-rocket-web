@@ -10,7 +10,7 @@ import {
   GROUP_LABELS, PARAM_SPECS, PRIMARY_PARAMS, formatParam,
   type ParamGroup, type ParamKey, type Params,
 } from '../sim/params';
-import { buildVehicle, type Vehicle } from '../sim/vehicle';
+import { buildVehicle, thrustAt, type Vehicle } from '../sim/vehicle';
 import { BUDGET_ITEM_KEYS, computeBudget, type Budget, type Check } from '../sim/budget';
 import { circularVelocity } from '../sim/geo';
 import { primaryField, type Control, type ControlHost } from './controls';
@@ -48,7 +48,7 @@ const DERIVED: Array<{ label: string; unit: string; pick: (v: Vehicle, b: Budget
     pick: (v) => (circularVelocity(v.guidance.targetOrbitAlt) / 1000).toFixed(2),
   },
   { label: '总 Δv 能力', unit: 'km/s', pick: (_v, b) => (b.available / 1000).toFixed(2) },
-  { label: '起飞推力', unit: 'MN', pick: (v) => (v.stage1.thrustSL / 1e6).toFixed(2) },
+  { label: '起飞推力', unit: 'MN', pick: (v) => (thrustAt(v.stage1, 0) / 1e6).toFixed(2) },
 ];
 
 export function createPrepView(host: ControlHost): PrepView {

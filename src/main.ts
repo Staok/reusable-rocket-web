@@ -7,7 +7,7 @@
 
 import './styles.css';
 
-import { defaultParams, type ParamKey, type Params } from './sim/params';
+import { PARAM_SPECS, defaultParams, type ParamKey, type Params } from './sim/params';
 import { buildVehicle } from './sim/vehicle';
 import { solveMission, type MissionSolution } from './sim/mission';
 import { createPrepView } from './ui/prep';
@@ -214,6 +214,9 @@ function toast(message: string) {
 }
 
 // ── 启动 ────────────────────────────────────────────────────────────────
+
+// 首屏那句"N 项可调参数"直接数注册表，加参数时不会忘记改文案
+byId('param-count').textContent = String(PARAM_SPECS.length);
 
 refreshAll();
 requestAnimationFrame(frame);

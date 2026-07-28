@@ -98,12 +98,65 @@ main { padding-top: var(--topbar-h); }
   max-width: 1180px; margin: 0 auto; padding: 0 clamp(20px, 5vw, 56px);
   width: 100%;
 }
-.hero-glow {
-  position: absolute; inset: 0; z-index: 1; pointer-events: none;
+/* 首屏天空：远近两层星场 + 地球临边 + 大气辉光。
+   全部是 CSS 合成层，不占首屏 JS，也不会推迟可交互时间。 */
+.sky {
+  position: absolute; inset: 0; z-index: 1; pointer-events: none; overflow: hidden;
   background:
-    radial-gradient(60% 55% at 78% 18%, rgba(255, 122, 47, 0.16), transparent 62%),
-    radial-gradient(70% 60% at 12% 82%, rgba(88, 205, 240, 0.13), transparent 60%),
-    linear-gradient(180deg, var(--bg) 0%, var(--bg-2) 55%, var(--bg) 100%);
+    radial-gradient(65% 50% at 80% 8%, rgba(255, 122, 47, 0.13), transparent 60%),
+    linear-gradient(180deg, #03050b 0%, #060a15 46%, #070c1a 100%);
+}
+
+.stars {
+  position: absolute; left: 0; right: 0; top: 0; height: 200%;
+  background-repeat: repeat;
+  will-change: transform;
+}
+/* 每个 tile 撒若干颗星，两层不同密度与速度形成视差 */
+.stars-far {
+  background-size: 220px 220px;
+  background-image:
+    radial-gradient(1px 1px at 30px 44px, rgba(255, 255, 255, 0.55), transparent),
+    radial-gradient(1px 1px at 142px 18px, rgba(255, 255, 255, 0.38), transparent),
+    radial-gradient(1px 1px at 88px 152px, rgba(255, 255, 255, 0.45), transparent),
+    radial-gradient(1px 1px at 196px 108px, rgba(200, 226, 255, 0.42), transparent),
+    radial-gradient(1px 1px at 12px 190px, rgba(255, 255, 255, 0.3), transparent);
+  animation: sky-drift 300s linear infinite;
+}
+.stars-near {
+  background-size: 340px 340px;
+  background-image:
+    radial-gradient(1.6px 1.6px at 58px 96px, rgba(255, 255, 255, 0.92), transparent),
+    radial-gradient(1.4px 1.4px at 268px 40px, rgba(214, 234, 255, 0.8), transparent),
+    radial-gradient(1.8px 1.8px at 168px 276px, rgba(255, 244, 226, 0.85), transparent),
+    radial-gradient(1.3px 1.3px at 316px 210px, rgba(255, 255, 255, 0.7), transparent);
+  animation: sky-drift 170s linear infinite, twinkle 7s ease-in-out infinite;
+}
+@keyframes sky-drift { to { transform: translate3d(0, -50%, 0); } }
+@keyframes twinkle { 0%, 100% { opacity: 0.75; } 50% { opacity: 1; } }
+
+/* 地球临边：一个巨大的圆，只在首屏底部露出顶上一道弧。
+   用百分比定位而非 vw 偏移，弧顶的位置才不会随窗口宽高比乱跑。 */
+.limb {
+  position: absolute; left: 50%; top: 80%; transform: translateX(-50%);
+  width: 240vw; aspect-ratio: 1; border-radius: 50%;
+  background: radial-gradient(circle at 50% 38%,
+    #1d4a78 0%, #122b4d 24%, #0a1730 42%, #05070e 60%);
+  /* 第一层是大气那一线蓝边（从太空看地球最动人的一笔），第二层是它的辉光 */
+  box-shadow:
+    0 -1.5px 0 0 rgba(158, 224, 255, 0.62),
+    0 -6px 70px 8px rgba(96, 186, 240, 0.3);
+}
+/* 临边上方的高层辉光，让弧线和星空之间有一层过渡而不是硬边 */
+.airglow {
+  position: absolute; left: 0; right: 0; top: 46%; bottom: 0;
+  background: linear-gradient(180deg,
+    transparent, rgba(72, 158, 226, 0.1) 62%, rgba(96, 186, 240, 0.16) 100%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stars-far, .stars-near { animation: none; }
+  .scroll-hint i { animation: none; }
 }
 
 .eyebrow {
@@ -119,8 +172,20 @@ main { padding-top: var(--topbar-h); }
 .lede { max-width: 62ch; color: var(--text-2); font-size: clamp(15px, 1.5vw, 17.5px); }
 .hero-cta { display: flex; gap: 12px; margin-top: 36px; flex-wrap: wrap; }
 
+.hero-facts {
+  list-style: none; display: flex; flex-wrap: wrap; gap: clamp(20px, 4vw, 46px);
+  margin-top: 44px; padding-top: 26px; border-top: 1px solid var(--line);
+  max-width: 720px;
+}
+.hero-facts li { display: flex; flex-direction: column; gap: 1px; }
+.hero-facts b {
+  font-family: var(--mono); font-size: clamp(20px, 2.6vw, 27px);
+  font-weight: 600; letter-spacing: -0.02em; color: var(--text);
+}
+.hero-facts span { font-size: 12.5px; color: var(--text-3); }
+
 .scroll-hint {
-  margin-top: 64px; display: flex; align-items: center; gap: 12px;
+  margin-top: 52px; display: flex; align-items: center; gap: 12px;
   color: var(--text-3); font-size: 12.5px; font-family: var(--mono);
   letter-spacing: 0.1em;
 }
@@ -157,11 +222,128 @@ main { padding-top: var(--topbar-h); }
 
 .page { max-width: 1180px; margin: 0 auto; padding: 0 clamp(20px, 5vw, 56px) 120px; }
 
-.block { padding: 64px 0; border-top: 1px solid var(--line); }
+.page { counter-reset: block; }
+.block { padding: 64px 0; border-top: 1px solid var(--line); counter-increment: block; }
 .block:first-child { border-top: none; }
 .block-head { margin-bottom: 28px; }
-.block-head h2 { font-size: clamp(21px, 2.4vw, 27px); margin-bottom: 8px; }
+.block-head h2 {
+  font-size: clamp(21px, 2.4vw, 27px); margin-bottom: 8px;
+  display: flex; align-items: baseline; gap: 13px;
+}
+/* 章节序号 —— 让整页像一份有编号的技术文档，而不是一堆卡片 */
+.block-head h2::before {
+  content: counter(block, decimal-leading-zero);
+  font-family: var(--mono); font-size: 12px; font-weight: 500;
+  color: var(--text-3); letter-spacing: 0.1em;
+  border: 1px solid var(--line); border-radius: 6px;
+  padding: 2px 7px; flex: none; transform: translateY(-2px);
+}
+.block-launch .block-head h2::before { display: none; }
 .block-head p { color: var(--text-3); font-size: 14.5px; max-width: 68ch; }
+
+/* ── 可达性：键盘用户必须看得见焦点 ─────────────────────────────────── */
+
+:focus-visible {
+  outline: 2px solid var(--data); outline-offset: 3px; border-radius: 6px;
+}
+::selection { background: rgba(88, 205, 240, 0.3); color: #fff; }
+
+/* ── 三步引导 ────────────────────────────────────────────────────────── */
+
+.block-steps { padding-top: 56px; }
+.steps {
+  list-style: none; display: grid; gap: 14px; counter-reset: step;
+  grid-template-columns: repeat(auto-fit, minmax(268px, 1fr));
+}
+.steps li {
+  position: relative; padding: 22px 22px 24px;
+  border: 1px solid var(--line); border-radius: var(--radius);
+  background: linear-gradient(160deg, var(--surface-2), var(--surface));
+  overflow: hidden;
+}
+.steps li::before {
+  content: ""; position: absolute; inset: 0 auto 0 0; width: 2px;
+  background: linear-gradient(180deg, var(--data), transparent 78%);
+  opacity: 0.75;
+}
+.step-no {
+  display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%;
+  font-family: var(--mono); font-size: 14px; font-weight: 650;
+  color: var(--data); background: var(--data-soft);
+  border: 1px solid rgba(88, 205, 240, 0.35); margin-bottom: 13px;
+}
+.steps h3 { font-size: 16px; margin-bottom: 7px; }
+.steps p { font-size: 13.5px; color: var(--text-2); line-height: 1.7; }
+
+/* ── 科学原理卡 ──────────────────────────────────────────────────────── */
+
+.law-grid { display: grid; gap: 12px; }
+.law {
+  border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--surface); overflow: hidden;
+  transition: border-color 0.2s ease, background 0.2s ease;
+}
+.law[open] { border-color: var(--line-strong); background: var(--surface-2); }
+.law summary {
+  display: flex; align-items: center; gap: 14px; cursor: pointer;
+  padding: 17px 20px; list-style: none; user-select: none;
+}
+.law summary::-webkit-details-marker { display: none; }
+.law summary::after {
+  content: "＋"; margin-left: auto; color: var(--text-3);
+  font-size: 15px; transition: transform 0.22s ease, color 0.2s ease;
+}
+.law[open] summary::after { content: "－"; color: var(--data); }
+.law summary:hover::after { color: var(--text); }
+.law summary h3 { font-size: 15.5px; font-weight: 600; }
+.law-tag {
+  flex: none; font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em;
+  color: var(--data); background: var(--data-soft);
+  border: 1px solid rgba(88, 205, 240, 0.28);
+  padding: 3px 9px; border-radius: 999px;
+}
+.law-body { padding: 0 20px 20px 20px; }
+.law-body > p { font-size: 14px; color: var(--text-2); line-height: 1.78; }
+.law-body > p + p { margin-top: 12px; }
+.law-body b { color: var(--text); font-weight: 600; }
+
+.formula {
+  font-family: var(--mono); font-size: 15px !important; color: var(--text) !important;
+  background: rgba(0, 0, 0, 0.35); border: 1px solid var(--line);
+  border-left: 3px solid var(--data);
+  border-radius: 10px; padding: 13px 16px; margin-bottom: 14px;
+  overflow-x: auto; letter-spacing: 0.01em;
+}
+.formula sub { font-size: 0.72em; }
+
+.law-so {
+  border-left: 2px solid var(--ignite); padding-left: 14px;
+  color: var(--text-2) !important;
+}
+
+/* ── 数据出处 ────────────────────────────────────────────────────────── */
+
+.src-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+.src {
+  border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--surface); padding: 19px 21px;
+}
+.src h3 {
+  font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase;
+  color: var(--data); margin-bottom: 12px; font-weight: 650;
+}
+.src ul { list-style: none; display: grid; gap: 9px; }
+.src li {
+  font-size: 13px; color: var(--text-2); line-height: 1.7;
+  padding-left: 15px; position: relative;
+}
+.src li::before {
+  content: "·"; position: absolute; left: 3px; top: -1px;
+  color: var(--text-3); font-weight: 700;
+}
+.src b { color: var(--text); font-weight: 600; }
+.src-warn { border-color: rgba(251, 191, 36, 0.28); background: rgba(251, 191, 36, 0.045); }
+.src-warn h3 { color: var(--warn); }
 
 /* ── 参数控件 ────────────────────────────────────────────────────────── */
 
@@ -248,11 +430,18 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
 /* ── 预检 ────────────────────────────────────────────────────────────── */
 
 .verdict {
+  position: relative; overflow: hidden;
   border-radius: var(--radius); padding: 18px 22px; margin-bottom: 16px;
   display: flex; align-items: center; gap: 15px;
   border: 1px solid var(--line); background: var(--surface);
+  transition: border-color 0.3s ease, background 0.3s ease;
 }
-.verdict-dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+.verdict-dot {
+  width: 10px; height: 10px; border-radius: 50%; flex: none;
+  animation: beacon 2.4s ease-in-out infinite;
+}
+@keyframes beacon { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) { .verdict-dot { animation: none; } }
 .verdict-text { font-size: 16px; font-weight: 560; }
 .verdict.lv-ok { border-color: rgba(74, 222, 128, 0.4); background: rgba(74, 222, 128, 0.07); }
 .verdict.lv-ok .verdict-dot { background: var(--ok); box-shadow: 0 0 14px var(--ok); }
@@ -298,8 +487,13 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
 }
 .stat {
+  position: relative; overflow: hidden;
   background: var(--surface); border: 1px solid var(--line);
   border-radius: 11px; padding: 13px 15px;
+}
+.stat::before {
+  content: ""; position: absolute; inset: 0 0 auto 0; height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(88, 205, 240, 0.5), transparent);
 }
 .stat-k { font-size: 11.5px; color: var(--text-3); letter-spacing: 0.04em; }
 .stat-v { font-family: var(--mono); font-size: 19px; margin-top: 3px; font-weight: 600; }
@@ -373,6 +567,11 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
 .mrow-ctl { display: flex; align-items: center; gap: 12px; }
 .mrow-ctl input[type="range"] { flex: 1; min-width: 120px; }
 .mrow-hint { font-size: 12px; color: var(--text-3); margin-top: 7px; line-height: 1.55; }
+.mrow-source {
+  font-size: 11.5px; color: var(--text-3); margin-top: 6px; line-height: 1.6;
+  padding-left: 11px; border-left: 2px solid rgba(88, 205, 240, 0.32);
+}
+.mrow-source::before { content: "出处 "; color: var(--data); letter-spacing: 0.06em; }
 
 /* ── 发射页 ──────────────────────────────────────────────────────────── */
 
@@ -402,6 +601,15 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
   color: var(--ignite); font-family: var(--sans); font-weight: 650;
   font-size: 14px; margin-bottom: 6px;
 }
+.hud-badge {
+  font-family: var(--sans); font-size: 11px; font-weight: 600;
+  color: var(--data); background: var(--data-soft);
+  border: 1px solid rgba(88, 205, 240, 0.35);
+  border-radius: 999px; padding: 3px 10px; margin-bottom: 7px;
+  display: inline-block; letter-spacing: 0.02em;
+  animation: badge-in 0.4s cubic-bezier(0.2, 0.9, 0.3, 1.3);
+}
+@keyframes badge-in { from { opacity: 0; transform: translateY(-4px) scale(0.9); } }
 .hud-sep { height: 1px; background: var(--line); margin: 9px 0; }
 .hud-bar { height: 4px; background: rgba(255, 255, 255, 0.1); border-radius: 2px; margin-top: 5px; overflow: hidden; }
 .hud-bar i { display: block; height: 100%; background: var(--ignite); border-radius: 2px; }
@@ -565,4 +773,12 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
   .wf-hint { margin-left: 100px; }
   .tl-time { min-width: 108px; font-size: 13px; }
   .launch-cta { padding: 22px; }
+  .block { padding: 44px 0; }
+  .hero-facts { gap: 18px 26px; margin-top: 32px; padding-top: 20px; }
+  .scroll-hint { margin-top: 34px; }
+  .law summary { padding: 15px 16px; gap: 10px; }
+  .law summary h3 { font-size: 14.5px; }
+  .law-body { padding: 0 16px 17px; }
+  .formula { font-size: 13px !important; padding: 11px 13px; }
+  .limb, .airglow { bottom: -128vw; }
 }

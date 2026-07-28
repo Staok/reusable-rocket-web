@@ -6,6 +6,7 @@
  * 而这些行的结构从头到尾都没变过，只有数字在变。
  */
 
+import { KARMAN_LINE, machNumber } from '../sim/constants';
 import { ecefToEci, orbitElements, padMissDistance } from '../sim/geo';
 import {
   currentEvent, primaryTrack, sampleActive, trackActiveAt,
@@ -45,12 +46,16 @@ function buildVehiclePanel(root: HTMLElement) {
   root.replaceChildren();
   const title = el('div', 'hud-title', '全箭');
   const phase = el('div', 'hud-phase', '待发射');
-  root.append(title, phase);
+  // 越过卡门线是全程最有仪式感的一刻，值得单独标出来
+  const karman = el('div', 'hud-badge', `已越过卡门线 · ${KARMAN_LINE / 1000} km`);
+  karman.hidden = true;
+  root.append(title, phase, karman);
 
   const rows = {
     time: makeRow(root, '任务时间'),
     alt: makeRow(root, '高度'),
     speed: makeRow(root, '速度'),
+    mach: makeRow(root, '马赫数'),
     mass: makeRow(root, '质量'),
     q: makeRow(root, '动压'),
     accel: makeRow(root, '过载'),
@@ -69,7 +74,7 @@ function buildVehiclePanel(root: HTMLElement) {
   };
   root.appendChild(orbitBox);
 
-  return { title, phase, rows, throttle, throttleBar, orbitBox, orbit };
+  return { title, phase, karman, rows, throttle, throttleBar, orbitBox, orbit };
 }
 
 /** 右栏：正在返场的一级。 */
@@ -116,6 +121,10 @@ export function createHud(): Hud {
     if (f) {
       left.rows.alt.textContent = km(f.alt, f.alt < 10_000 ? 2 : 1);
       left.rows.speed.textContent = speed(f.speed);
+      // 大气层外声速无意义，马赫数只在还有空气的时候报
+      left.rows.mach.textContent = f.alt < KARMAN_LINE
+        ? `M ${machNumber(f.speed, f.alt).toFixed(2)}` : '—';
+      left.karman.hidden = f.alt < KARMAN_LINE;
       left.rows.mass.textContent = mass(f.mass);
       left.rows.q.textContent = pressure(f.q);
       left.rows.accel.textContent = `${f.accelG.toFixed(2)} g`;

@@ -174,6 +174,8 @@ export function modalRow(key: ParamKey, host: ControlHost): Control {
   const ctl = el('div', 'mrow-ctl');
   ctl.append(...input.nodes);
   row.append(head, ctl, el('p', 'mrow-hint', spec.hint));
+  // 默认值从哪来 —— 直接摆在参数旁边，而不是藏在文档里
+  if (spec.source) row.appendChild(el('p', 'mrow-source', spec.source));
 
   return {
     node: row,

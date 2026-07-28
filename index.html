@@ -24,24 +24,59 @@
   <!-- ════════════════ 准备 ════════════════ -->
   <section class="view is-active" id="view-prep">
     <div class="hero">
+      <div class="sky" aria-hidden="true">
+        <div class="stars stars-far"></div>
+        <div class="stars stars-near"></div>
+        <div class="limb"></div>
+        <div class="airglow"></div>
+      </div>
       <div class="hero-inner">
         <p class="eyebrow">两级入轨 · 一级回收 · 全程可解算</p>
         <h1>把一枚火箭<br />送上轨道，再让它回来。</h1>
         <p class="lede">
-          一级点火七十秒后穿过最大动压，两分钟后关机分离，随即掉头准备返场；
+          一级点火一分钟后穿过最大动压，两分钟后关机分离，随即掉头准备返场；
           二级继续把有效载荷推向几百公里外的圆轨道。
           下面每一个数字都会真实改变这条弹道 —— 包括它会不会失败。
         </p>
         <div class="hero-cta">
-          <button class="btn btn-primary" id="hero-configure">调整参数</button>
+          <button class="btn btn-primary" id="hero-configure">开始调参数</button>
           <button class="btn btn-ghost" id="hero-launch">直接发射 →</button>
         </div>
+        <ul class="hero-facts">
+          <li><b id="param-count">–</b><span>项可调参数</span></li>
+          <li><b>1976</b><span>标准大气模型</span></li>
+          <li><b>&lt;1 s</b><span>解算完整弹道</span></li>
+          <li><b>0</b><span>后端与账号</span></li>
+        </ul>
         <div class="scroll-hint" aria-hidden="true"><span>向下滚动</span><i></i></div>
       </div>
-      <div class="hero-glow" aria-hidden="true"></div>
     </div>
 
     <div class="page">
+      <section class="block block-steps">
+        <header class="block-head">
+          <h2>三步就能飞一次</h2>
+          <p>不需要任何航天背景。看不懂的名词都可以先跳过 —— 拖动滑块本身就会告诉你答案。</p>
+        </header>
+        <ol class="steps">
+          <li>
+            <span class="step-no">1</span>
+            <h3>拖几个滑块</h3>
+            <p>荷载多重、送到多高、一级怎么回来。留多少燃料给回收，是这里最有意思的一个取舍。</p>
+          </li>
+          <li>
+            <span class="step-no">2</span>
+            <h3>看预检怎么说</h3>
+            <p>还没点火，账就已经算完了：绿灯代表能飞，红灯会直接告诉你差多少米每秒、该动哪个参数。</p>
+          </li>
+          <li>
+            <span class="step-no">3</span>
+            <h3>按下「发射！」</h3>
+            <p>整条弹道一次性解算完成，然后像看录像一样拖动时间轴 —— 可以倒带、变速、切五种视角。</p>
+          </li>
+        </ol>
+      </section>
+
       <section class="block">
         <header class="block-head">
           <h2>主要参数</h2>
@@ -53,7 +88,7 @@
       <section class="block">
         <header class="block-head">
           <h2>发射前预检</h2>
-          <p>点火之前先用齐奥尔科夫斯基公式算清楚：这个构型行不行，差多少。</p>
+          <p>点火之前先用齐奥尔科夫斯基公式把账算清楚：这个构型行不行，差多少。</p>
         </header>
         <div class="verdict" id="verdict"></div>
         <div class="check-grid" id="checks"></div>
@@ -62,21 +97,169 @@
       <section class="block">
         <header class="block-head">
           <h2>Δv 预算</h2>
-          <p>速度增量是火箭的货币。这张图说明它被花在了哪里。</p>
+          <p>速度增量（Δv）是火箭的货币。这张图说明它被花在了哪里，以及还剩多少。</p>
         </header>
         <div class="waterfall" id="waterfall"></div>
+      </section>
+
+      <!-- ── 科学原理 ── -->
+      <section class="block">
+        <header class="block-head">
+          <h2>为什么是这样</h2>
+          <p>
+            五条支配这枚火箭的规律。每条都配了公式，但公式下面那句大白话才是重点 ——
+            读完你会明白上面那些滑块为什么会互相打架。
+          </p>
+        </header>
+        <div class="law-grid">
+
+          <details class="law" open>
+            <summary>
+              <span class="law-tag">质量</span>
+              <h3>火箭方程：为什么运力这么金贵</h3>
+            </summary>
+            <div class="law-body">
+              <p class="formula">Δv = I<sub>sp</sub> · g<sub>0</sub> · ln( m<sub>初</sub> / m<sub>末</sub> )</p>
+              <p>
+                火箭能获得的速度增量，只取决于<b>比冲</b>（发动机的燃效）和<b>起止质量之比的对数</b>。
+                注意是<b>对数</b> —— 想让速度翻倍，燃料要多到指数级。
+              </p>
+              <p class="law-so">
+                所以：荷载每多一公斤，塔基就要多几十公斤推进剂；干重每省一公斤，几乎等价于多一公斤运力。
+                拖动「荷载质量」时，Δv 余量掉得比你预期的快得多。
+              </p>
+            </div>
+          </details>
+
+          <details class="law">
+            <summary>
+              <span class="law-tag">轨道</span>
+              <h3>入轨不是飞得高，是飞得快</h3>
+            </summary>
+            <div class="law-body">
+              <p class="formula">v<sub>圆</sub> = √( μ / r ) ≈ 7.67 km/s @ 400 km</p>
+              <p>
+                400 km 的高度只值大约 4 km/s 的势能，而维持在那个高度不掉下来需要 7.7 km/s 的横向速度。
+                火箭大部分时间不是在往上爬，是在<b>横着加速</b>。
+              </p>
+              <p class="law-so">
+                所以：上升段要做「重力转弯」，尽早把箭体压平。转得太早会撞进稠密大气，
+                太晚则一直在跟重力硬顶 —— 这就是「转弯结束高度」和「转弯剖面指数」在权衡的东西。
+              </p>
+            </div>
+          </details>
+
+          <details class="law">
+            <summary>
+              <span class="law-tag">大气</span>
+              <h3>最大动压：飞得太快会被空气撕碎</h3>
+            </summary>
+            <div class="law-body">
+              <p class="formula">q = ½ · ρ(h) · v²</p>
+              <p>
+                速度在涨、空气密度在指数级地掉，两者相乘会在起飞后一分钟左右出现一个峰值，
+                这就是 Max-Q。真实猎鹰 9 在此前后主动节流，正是为了压住这个峰。
+              </p>
+              <p class="law-so">
+                所以：起飞推重比不是越大越好。推得太猛会更早、更狠地撞上 Max-Q；
+                本模拟会如实报出峰值大小与出现高度，你可以拿它和真实火箭的 30～35 kPa 比一比。
+              </p>
+            </div>
+          </details>
+
+          <details class="law">
+            <summary>
+              <span class="law-tag">回收</span>
+              <h3>回来是要花钱的，而且花两次</h3>
+            </summary>
+            <div class="law-body">
+              <p class="formula">m<sub>入轨</sub> ↓ ⟸ 回收预留 ↑ &nbsp;&nbsp;|&nbsp;&nbsp; 落点偏差 ↑ ⟸ 回收预留 ↓</p>
+              <p>
+                一级要留出返场的推进剂，而这些推进剂在上升段是<b>死重</b> —— 你得先把它们加速上去，
+                再带着它们减速回来。这就是可回收火箭运力低于一次性构型的根本原因。
+              </p>
+              <p class="law-so">
+                所以：「回收推进剂预留」两头都是失败。留太少飞不回来；
+                留太多则箭体着陆时依然过重，单台发动机推不住。中间那一段才是解。
+              </p>
+            </div>
+          </details>
+
+          <details class="law">
+            <summary>
+              <span class="law-tag">着陆</span>
+              <h3>悬停杀速：为什么只点一台发动机</h3>
+            </summary>
+            <div class="law-body">
+              <p class="formula">h = v² / (2a) &nbsp;&nbsp;|&nbsp;&nbsp; 推重比<sub>最小油门</sub> &lt; 1</p>
+              <p>
+                空箭很轻，九台发动机的最小油门推力仍然远大于它的重量 —— 一点火就会被顶回天上。
+                所以着陆只点中央一台，并且必须掐着「刚好在触地时速度归零」的时机点火，一次连续烧到底。
+              </p>
+              <p class="law-so">
+                所以：把「着陆点火台数」调到 3 会失败，不是因为推力不够，而是因为<b>节流不下去</b>。
+                这一条真实约束在本模拟里是硬的：着陆点火不允许中途熄火再复燃。
+              </p>
+            </div>
+          </details>
+
+        </div>
       </section>
 
       <section class="block">
         <header class="block-head">
           <h2>全部参数</h2>
           <p>
-            这里只读。要修改请点
+            这里只读，改过的项会变成橙色。要修改请点
             <button class="btn btn-inline" id="open-modal">打开全部可调参数</button>
+            —— 每一项都能拖动或直接输入，旁边标注了默认值的出处。
           </p>
         </header>
         <div class="derived" id="derived"></div>
         <div class="readout" id="readout"></div>
+      </section>
+
+      <!-- ── 数据出处 ── -->
+      <section class="block">
+        <header class="block-head">
+          <h2>数据出处与已知简化</h2>
+          <p>凡是能引用公开数据的都注明来源；凡是只能靠工程估计的，也如实说明。</p>
+        </header>
+        <div class="src-grid">
+          <div class="src">
+            <h3>物理常量</h3>
+            <ul>
+              <li><b>GM = 3.986004418×10¹⁴ m³/s²</b>、<b>ω = 7.292115×10⁻⁵ rad/s</b> —— WGS-84（NIMA TR8350.2）</li>
+              <li><b>R = 6371 km</b> —— IUGG 平均地球半径</li>
+              <li><b>g₀ = 9.80665 m/s²</b> —— ISO 80000-3 标准重力加速度</li>
+            </ul>
+          </div>
+          <div class="src">
+            <h3>大气模型</h3>
+            <ul>
+              <li><b>U.S. Standard Atmosphere, 1976</b>（NASA-TM-X-74335）表 I 的 7 段基准高度、温度梯度与基准压强</li>
+              <li>密度由状态方程 ρ = p/(RT) 导出，因此温度、压强、密度三个剖面天然自洽、层界连续</li>
+              <li>单元测试逐点核对了 12 个高度上的温度、压强、密度，相对误差均 &lt; 0.1%</li>
+            </ul>
+          </div>
+          <div class="src">
+            <h3>火箭构型</h3>
+            <ul>
+              <li>默认参数对标<b>猎鹰 9 号 Block 5 / Full Thrust</b>：一级 433.1 t 起飞 / 410.9 t 推进剂 / 9 × 梅林 1D（845 kN、282→311 s）</li>
+              <li>二级 111.5 t / 107.5 t 推进剂 / 真空版梅林 934 kN、348 s；整流罩 1.7 t</li>
+              <li>每个参数在弹窗里都标了自己的出处，无公开数据的一律标为「本模型标定值」</li>
+            </ul>
+          </div>
+          <div class="src src-warn">
+            <h3>诚实的简化</h3>
+            <ul>
+              <li><b>球体地球</b>，无扁率、无 J₂ 摄动；轨道要素是二体问题的解析解</li>
+              <li><b>无栅格舵气动操纵</b>。真实一级靠栅格舵做横向修正、几乎不耗推进剂；本模拟全部由发动机承担，因此回收预留需要 10%~19%，而真实猎鹰 9 只需百分之几。<b>趋势对，绝对值偏保守。</b></li>
+              <li><b>姿态是运动学的</b>，不解算转动惯量与控制力矩；无气动加热、无结构载荷上限</li>
+              <li><b>预检是解析估算</b>，不是解算的复制品。判「红」一定不能飞；判「绿」仍以实际解算为准</li>
+            </ul>
+          </div>
+        </div>
       </section>
 
       <section class="block block-launch">

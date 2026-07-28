@@ -2,21 +2,25 @@
  * three.js 渲染层。
  *
  * 尺度是这里最棘手的问题：地球半径 6371 km，火箭全长 66 m，相差十万倍。
- * 原版的做法是把火箭放大 500 倍（于是它高 21 km）、着陆场放大 1000 倍
- * （于是半径 100 km，两个场坪完全重叠），"精确着陆"因此失去视觉意义。
- *
- * 这里全部按真实尺度建模，改用两个手段解决可见性：
+ * 全部按真实尺度建模，用两个手段解决可见性：
  *   · 对数深度缓冲，让近处的米级细节和远处的千公里同框而不 z-fighting；
  *   · 每个飞行体额外挂一个屏幕尺寸恒定的标记点，远景下仍然看得见它在哪。
  * 于是"火箭落在 45 m 的场坪里"这件事，凑近看是真的。
+ *
+ * **渲染在地固系（ECEF）里做，不是惯性系。**
+ * 物理是在 ECI 里积分的，但如果照搬到画面上：地面设施随地球转，而轨迹是惯性系
+ * 的一串定点，于是上升尾迹会从发射台上"脱开"往西飘 —— 一百二十秒就是五十公里，
+ * 看起来完全不对。改到地固系后，地面不动、星空按 −ω·t 转（这正是站在地面上
+ * 看到的样子），尾迹钉在发射台上、回收弹道明显连到着陆场，
+ * 轨道段则自然显示成一条向西进动的螺旋 —— 也就是星下点轨迹本来的样子。
  */
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 
 import { EARTH_RADIUS } from '../sim/constants';
-import { ecefFromLatLon, enuFrame } from '../sim/geo';
-import type { Vec3 } from '../sim/vec3';
+import { altitudeOf, ecefFromLatLon, enuFrame } from '../sim/geo';
+import { rotateZ, type Vec3 } from '../sim/vec3';
 import { sampleActive, type BodyFrame, type MissionSolution, type Track } from '../sim/mission';
 import { PAYLOAD_DRAG_AREA, thrustAt, type Vehicle } from '../sim/vehicle';
 
@@ -36,10 +40,30 @@ const GROUND_APRON_RADIUS = 2000;
 
 /** 发射工位的场坪半径 [m] —— 纯装饰，与物理判定用的着陆场半径无关。 */
 const LAUNCH_COMPLEX_RADIUS = 40;
-/** 自动跟随时，一级低于这个高度就抢过主视角 [m] */
-const BOOSTER_FOCUS_ALT = 140_000;
 
-export type CameraTarget = 'auto' | 'stack' | 'booster' | 'payload' | 'globe';
+// ── 构图参数 ────────────────────────────────────────────────────────────────
+/** 贴地时的机位距离 [m]：约让 66 m 的箭体占到画面高度的一半 */
+const VIEW_NEAR = 150;
+/** 拉开的上限 [m]：再远箭体就只剩画面高度的 8%，成了一个点 */
+const VIEW_FAR = 900;
+/** 每米高度把机位拉远多少米 —— 约在 8 km 高度达到上限 */
+const VIEW_GROWTH = 0.094;
+/** 机位低于目标的俯仰角 [rad]：为负才是"从下往上看" */
+const VIEW_TILT = (10 * Math.PI) / 180;
+/** 机位离地的最低高度 [m]，免得钻到地底下 */
+const MIN_EYE_ALT = 12;
+/** 跟随视角允许拉到多远 [m] —— 给用户留出看全貌的余地 */
+const FOLLOW_MAX_DISTANCE = 400_000;
+/** 全局视角偏离发射场天顶的角度 [rad]，正值表示朝南偏 */
+const GLOBE_TILT = (38 * Math.PI) / 180;
+/** 全局视角的距离，以地球半径为单位 */
+const GLOBE_DISTANCE = 3.2;
+
+/**
+ * 三个视角。「一级」在分离前跟随全箭，分离后跟随返场的一级；
+ * 「荷载」在部署前跟随上面级，部署后跟随荷载 —— 都是同一个观察对象的连续故事。
+ */
+export type CameraTarget = 'booster' | 'payload' | 'globe';
 
 export interface SceneView {
   load(sol: MissionSolution): void;
@@ -47,6 +71,9 @@ export interface SceneView {
   /** 时间没变时只重绘一帧，用于让相机拖动仍然顺滑 */
   redraw(): void;
   setTarget(target: CameraTarget): void;
+  /** 机位距离在可用区间里的比例，0 最近、1 最远 */
+  zoomFraction(): number;
+  setZoomFraction(f: number): void;
   resize(): void;
   dispose(): void;
 }
@@ -300,15 +327,20 @@ function countUpTo(times: Float32Array, t: number): number {
   return lo;
 }
 
-/** 预生成整条轨迹的顶点，播放时只调整 drawRange —— 拖时间轴因此是 O(log n)。 */
-function buildTrail(track: Track, color: number): { line: THREE.Line; times: Float32Array } {
+/**
+ * 预生成整条轨迹的顶点，播放时只调整 drawRange —— 拖时间轴因此是 O(log n)。
+ * 每个采样点都按**它自己的时刻**转到地固系，尾迹才会钉在发射台与着陆场上。
+ */
+function buildTrail(
+  track: Track, color: number, omega: number,
+): { line: THREE.Line; times: Float32Array } {
   const maxPoints = 4000;
   const stride = Math.max(1, Math.ceil(track.times.length / maxPoints));
   const count = Math.ceil(track.times.length / stride);
   const pos = new Float32Array(count * 3);
   const times = new Float32Array(count);
   for (let i = 0, j = 0; i < track.times.length; i += stride, j++) {
-    const p = track.frames[i].pos;
+    const p = rotateZ(track.frames[i].pos, -omega * track.times[i]);
     pos[j * 3] = p[0];
     pos[j * 3 + 1] = p[1];
     pos[j * 3 + 2] = p[2];
@@ -343,43 +375,30 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
   controls.enablePan = false;
 
   scene.add(new THREE.AmbientLight(0xffffff, 0.34));
-  const sun = new THREE.DirectionalLight(0xfff3e0, 2.6);
-  sun.position.set(1, 0.42, 0.65).multiplyScalar(EARTH_RADIUS * 12);
-  scene.add(sun);
-
-  scene.add(buildStars());
-
-  /** 地固系内容（地面设施）挂在这个组里，按 ω·t 旋转即可与惯性系保持一致。 */
-  const earthGroup = new THREE.Group();
-  earthGroup.add(buildEarth());
-  scene.add(earthGroup);
-
-  const flightGroup = new THREE.Group();
-  scene.add(flightGroup);
 
   /**
-   * 切换焦点时给出的默认机位方向 —— 必须按**当地**地平面构造。
-   * 用一个固定的惯性系方向会在南半球把相机放到地面以下：实测发射场纬度 −45°
-   * 时相机高度是 −6.6 m，−60° 时 −61 m。地球网格是正面渲染的，从内部看会被
-   * 背面剔除掉，于是整颗星球凭空消失，观众在地底下看发射。
+   * 惯性系里静止的东西（恒星、太阳）挂在这里，整组按 −ω·t 转 ——
+   * 站在地面上看到的正是这个：地不动，天在转。
    */
-  const defaultViewDir = (pos: THREE.Vector3): THREE.Vector3 => {
-    const { east, north, up } = enuFrame([pos.x, pos.y, pos.z]);
-    return new THREE.Vector3()
-      .addScaledVector(toVec(east), 0.62)
-      .addScaledVector(toVec(north), 0.34)
-      .addScaledVector(toVec(up), 0.70)
-      .normalize();
-  };
+  const skyGroup = new THREE.Group();
+  const sun = new THREE.DirectionalLight(0xfff3e0, 2.6);
+  sun.position.set(1, 0.42, 0.65).multiplyScalar(EARTH_RADIUS * 12);
+  skyGroup.add(sun);
+  skyGroup.add(buildStars());
+  scene.add(skyGroup);
+
+  /** 地固系：地球、场坪、飞行体、轨迹全在这里，彼此的相对位置就是眼睛看到的。 */
+  const world = new THREE.Group();
+  world.add(buildEarth());
+  scene.add(world);
 
   let sol: MissionSolution | null = null;
-  let target: CameraTarget = 'auto';
-  let userAdjusted = false;
+  let target: CameraTarget = 'booster';
   let lastFocusKey = '';
-  /** 全局视角是否已经摆好机位 —— 摆一次就交给用户 */
-  let globeFramed = false;
-
-  controls.addEventListener('start', () => { userAdjusted = true; });
+  /** 需要重新构图（切换视角、重新解算）—— 之后就把镜头交给用户 */
+  let needsReframe = true;
+  /** 上一帧的注视点，用于跟随时保持用户选定的相对方位 */
+  const prevLook = new THREE.Vector3();
 
   // 复用的可变对象
   const disposables: THREE.Object3D[] = [];
@@ -446,26 +465,26 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
   function load(next: MissionSolution) {
     clearScene();
     sol = next;
-    userAdjusted = false;
+    needsReframe = true;
     lastFocusKey = '';
     const v = next.vehicle;
 
     // 地面设施
-    const launch = track(buildPad(LAUNCH_COMPLEX_RADIUS, 0x9aa6b8), earthGroup);
+    const launch = track(buildPad(LAUNCH_COMPLEX_RADIUS, 0x9aa6b8), world);
     placeOnSurface(launch, next.launchSiteEcef);
 
-    const pad1 = track(buildPad(v.guidance.padRadius, COLOR_BOOSTER), earthGroup);
+    const pad1 = track(buildPad(v.guidance.padRadius, COLOR_BOOSTER), world);
     placeOnSurface(pad1, next.padS1Ecef);
 
     if (next.padS2Ecef) {
-      const pad2 = track(buildPad(v.guidance.padRadius, COLOR_VEHICLE), earthGroup);
+      const pad2 = track(buildPad(v.guidance.padRadius, COLOR_VEHICLE), world);
       placeOnSurface(pad2, next.padS2Ecef);
     }
 
     // 飞行体
     // 整流罩质量为 0 时相位机根本不会发抛罩事件，模型上也就不该长这个锥头
     const withFairing = v.fairingMass > 0;
-    stackMesh = track(new THREE.Group(), flightGroup);
+    stackMesh = track(new THREE.Group(), world);
     stackMesh.add(buildStage1(v));
     const upperOnStack = buildStage2(v, withFairing);
     upperOnStack.position.y = v.stage1.height;
@@ -474,11 +493,11 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     plume = makePlume(v.stage1.diameter / 2, s1FullThrust);
     stackMesh.add(plume);
 
-    boosterMesh = track(buildStage1(v), flightGroup);
+    boosterMesh = track(buildStage1(v), world);
     boosterPlume = makePlume(v.stage1.diameter / 2, s1FullThrust);
     boosterMesh.add(boosterPlume);
 
-    upperMesh = track(buildStage2(v, withFairing), flightGroup);
+    upperMesh = track(buildStage2(v, withFairing), world);
     upperPlume = makePlume(v.stage2.diameter / 2, thrustAt(v.stage2, 0));
     upperMesh.add(upperPlume);
     fairingMesh = upperMesh.getObjectByName('fairing') ?? null;
@@ -489,13 +508,13 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     payloadMesh = track(new THREE.Mesh(
       new THREE.BoxGeometry(payloadSide, payloadSide, payloadSide * 1.6),
       new THREE.MeshStandardMaterial({ color: COLOR_PAYLOAD, metalness: 0.6, roughness: 0.35 }),
-    ), flightGroup);
+    ), world);
 
     for (const [key, color] of [
       ['stack', COLOR_VEHICLE], ['booster', COLOR_BOOSTER],
       ['upper', COLOR_VEHICLE], ['payload', COLOR_PAYLOAD],
     ] as const) {
-      markers.set(key, track(marker(color), flightGroup));
+      markers.set(key, track(marker(color), world));
     }
 
     for (const [t, color] of [
@@ -503,8 +522,8 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
       [next.booster, COLOR_BOOSTER], [next.payload, COLOR_PAYLOAD],
     ] as const) {
       if (t.times.length < 2) continue;
-      const trail = buildTrail(t, color);
-      track(trail.line, flightGroup);
+      const trail = buildTrail(t, color, next.omega);
+      track(trail.line, world);
       trails.push(trail);
     }
 
@@ -514,10 +533,13 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
   /** 模型局部的箭体轴向，复用避免每帧为四个飞行体各新建一个矢量。 */
   const MODEL_AXIS = new THREE.Vector3(0, 1, 0);
 
+  /** 惯性系矢量 → 地固系。位置与姿态都要转，否则箭体会绕着自己的轴慢慢歪掉。 */
+  const toWorld = (v: Vec3, t: number): Vec3 => rotateZ(v, -(sol?.omega ?? 0) * t);
+
   /** 让模型的 +Y 轴对齐推力方向（即箭体轴向）。 */
-  function orient(obj: THREE.Object3D, f: BodyFrame) {
-    const axis = toVec(f.dir);
-    if (axis.lengthSq() < 1e-9) axis.copy(toVec(f.pos)).normalize();
+  function orient(obj: THREE.Object3D, dir: Vec3, pos: THREE.Vector3) {
+    const axis = toVec(dir);
+    if (axis.lengthSq() < 1e-9) axis.copy(pos).normalize();
     obj.quaternion.setFromUnitVectors(MODEL_AXIS, axis.normalize());
   }
 
@@ -533,8 +555,9 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     if (spriteMarker) spriteMarker.visible = f !== null;
     if (!f) return;
 
-    mesh.position.set(f.pos[0], f.pos[1], f.pos[2]);
-    orient(mesh, f);
+    const p = toWorld(f.pos, t);
+    mesh.position.set(p[0], p[1], p[2]);
+    orient(mesh, toWorld(f.dir, t), mesh.position);
     spriteMarker?.position.copy(mesh.position);
     if (plumeMesh) {
       // 尾焰长度要按**实际推力**画，而不是油门开度：上升段点 9 台、再入点 3 台、
@@ -550,48 +573,79 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     }
   }
 
-  /** 焦点选择：默认跟随"此刻最值得看的东西"。返回 null 表示看全局。 */
-  function focusFrame(t: number): { pos: THREE.Vector3; scale: number; key: string } | null {
-    if (!sol || target === 'globe') return null;
-
-    /**
-     * 轨迹结束之后停在最后一帧，而不是把镜头甩回全球视角。
-     * 一级在触地那一刻轨迹就结束了，若此时返回 null，着陆镜头会在落地后
-     * 0.1 秒把观众瞬移到一万五千公里外 —— 全片最精彩的一幕正好被切掉。
-     */
+  /**
+   * 跟随对象。两个视角讲的都是"同一个东西的完整故事"：
+   *  · 一级：分离前看整枚火箭，分离后看返场的那一级；
+   *  · 荷载：部署前看上面级，部署后看荷载本身。
+   * 轨迹结束后停在最后一帧，而不是把镜头甩走 —— 一级在触地那一刻轨迹就结束，
+   * 若此时切走，全片最精彩的一幕正好被切掉。
+   */
+  function followed(t: number): { key: string; f: BodyFrame } | null {
+    if (!sol) return null;
     const pick = (key: string, tr: Track): { key: string; f: BodyFrame } | null => {
       const f = sampleActive(tr, t);
       if (f) return { key, f };
       const n = tr.times.length;
       return n > 0 && t >= tr.times[n - 1] ? { key, f: tr.frames[n - 1] } : null;
     };
-    // 主飞行体：全箭 → 上面级 → 荷载。少了荷载这一环，任务末段（二级轨迹已结束、
-    // 荷载还在飞）会退化成全球视角
-    const primary = () => pick('stack', sol!.stack)
-      ?? pick('upper', sol!.upper) ?? pick('payload', sol!.payload);
+    return target === 'booster'
+      ? pick('stack', sol.stack) ?? pick('booster', sol.booster)
+      : pick('stack', sol.stack) ?? pick('upper', sol.upper) ?? pick('payload', sol.payload);
+  }
 
-    let chosen: { key: string; f: BodyFrame } | null;
-    if (target === 'booster' || target === 'payload') {
-      chosen = pick(target, sol[target]) ?? primary();
-    } else if (target === 'stack') chosen = primary();
-    else {
-      // auto：一级进入回收航段后它才是主角，否则跟着上升的箭
-      const booster = pick('booster', sol.booster);
-      chosen = booster && booster.f.alt < BOOSTER_FOCUS_ALT ? booster : (primary() ?? booster);
+  /**
+   * 按**人看东西的常理**构图。
+   *
+   * 关键是机位永远放在目标的正南方、并且略低于目标：
+   *  · 于是画面里"上"就是天，火箭起飞时是向上走的，不是俯视看它变小；
+   *  · 正南看向正北时，东在画面右侧 —— 火箭自西向东加速，就是向右上方飞；
+   *  · 一级返场时同样是从地面仰视它落下来，而不是从天上俯瞰。
+   * 机位高度有下限，不会钻到地底下去。
+   */
+  function frameShot(f: BodyFrame, t: number): { eye: THREE.Vector3; look: THREE.Vector3 } {
+    const p = toWorld(f.pos, t);
+    const { north, up } = enuFrame(p);
+    const size = sol!.vehicle.totalHeight;
+    const look = toVec(p).addScaledVector(toVec(up), size * 0.45);
+
+    // 起飞时贴身（像电视转播的那种近景），升空后拉开，但有上限 ——
+    // 不设上限的话火箭很快就缩成一个点，那就不叫"看火箭"了。
+    const alt = Math.max(0, f.alt);
+    const dist = Math.min(VIEW_FAR, VIEW_NEAR + alt * VIEW_GROWTH);
+    const eye = look.clone()
+      .addScaledVector(toVec(north), -dist * Math.cos(VIEW_TILT))
+      .addScaledVector(toVec(up), -dist * Math.sin(VIEW_TILT));
+
+    const eyeAlt = altitudeOf([eye.x, eye.y, eye.z]);
+    if (eyeAlt < MIN_EYE_ALT) {
+      eye.addScaledVector(toVec(up), MIN_EYE_ALT - eyeAlt);
     }
-    if (!chosen) return null;
+    return { eye, look };
+  }
 
-    // 贴近地面时拉近看着陆细节，高空时拉远看弹道。用连续函数而不是分段常数：
-    // 后者会在穿越 2 km / 60 km 时让机位距离瞬间跳三倍。
-    const alt = Math.max(0, chosen.f.alt);
-    const scale = sol.vehicle.totalHeight * (3.5 + 22.5 * Math.min(1, alt / 60_000));
-    return { pos: toVec(chosen.f.pos), scale, key: chosen.key };
+  /**
+   * 全局视角：自南向北俯看地球。
+   * 机位摆在发射场天顶方向偏南 GLOBE_TILT 处、相机上方向取当地天顶 ——
+   * 这样"右"恰好是正东（north × up = east），火箭自西向东入轨就是向右上方飞。
+   */
+  function globeShot(): { eye: THREE.Vector3; look: THREE.Vector3; up: THREE.Vector3 } {
+    const site = sol!.launchSiteEcef;
+    const { north, up } = enuFrame(site);
+    const dir = toVec(up).multiplyScalar(Math.cos(GLOBE_TILT))
+      .addScaledVector(toVec(north), -Math.sin(GLOBE_TILT))
+      .normalize();
+    return {
+      eye: dir.multiplyScalar(EARTH_RADIUS * GLOBE_DISTANCE),
+      look: new THREE.Vector3(0, 0, 0),
+      up: toVec(up),
+    };
   }
 
   function update(t: number) {
     if (!sol) return;
 
-    earthGroup.rotation.z = sol.omega * t;
+    // 地固系渲染：地面不动，星空按 −ω·t 转 —— 站在地上看到的就是这样
+    skyGroup.rotation.z = -sol.omega * t;
 
     place(stackMesh, 'stack', t, sol.stack, plume);
     place(boosterMesh, 'booster', t, sol.booster, boosterPlume);
@@ -605,34 +659,35 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
       trail.line.visible = count > 1;
     }
 
-    const focus = focusFrame(t);
-    if (focus) {
-      controls.target.copy(focus.pos);
-      if (!userAdjusted || focus.key !== lastFocusKey) {
-        // 切换焦点时重新给一个合适的机位，之后交给用户
-        camera.position.copy(focus.pos).addScaledVector(defaultViewDir(focus.pos), focus.scale);
-        userAdjusted = false;
-        lastFocusKey = focus.key;
-      } else {
-        // 跟随时保持用户选定的相对方位与距离。只兜住下限（别钻进模型里），
-        // 上限交给 OrbitControls —— 否则用户在着陆段想拉远看看全局，
-        // 下一帧就会被拽回箭体旁边，根本拉不开。
-        const offset = camera.position.clone().sub(controls.target);
-        const wanted = Math.max(offset.length(), focus.scale * 0.12);
-        camera.position.copy(focus.pos).addScaledVector(offset.normalize(), wanted);
-      }
+    const chosen = target === 'globe' ? null : followed(t);
+    if (chosen) {
+      const shot = frameShot(chosen.f, t);
+      controls.target.copy(shot.look);
       controls.minDistance = sol.vehicle.totalHeight * 0.6;
-      controls.maxDistance = EARTH_RADIUS * 12;
-      globeFramed = false;
+      controls.maxDistance = FOLLOW_MAX_DISTANCE;
+      if (needsReframe || chosen.key !== lastFocusKey) {
+        camera.up.copy(toVec(enuFrame(toWorld(chosen.f.pos, t)).up));
+        camera.position.copy(shot.eye);
+        needsReframe = false;
+        lastFocusKey = chosen.key;
+      } else {
+        // 跟随时保留用户选定的方位与距离，只把镜头平移到新的目标上
+        const offset = camera.position.clone().sub(prevLook);
+        camera.position.copy(shot.look).add(offset);
+      }
+      prevLook.copy(shot.look);
     } else {
-      controls.target.set(0, 0, 0);
+      const shot = globeShot();
+      controls.target.copy(shot.look);
       controls.minDistance = EARTH_RADIUS * 1.15;
       controls.maxDistance = EARTH_RADIUS * 30;
-      if (!globeFramed) {
-        camera.position.set(1, 0.55, 1).normalize().multiplyScalar(EARTH_RADIUS * 3.4);
-        globeFramed = true;
-        lastFocusKey = '';
+      if (needsReframe || lastFocusKey !== 'globe') {
+        camera.up.copy(shot.up);
+        camera.position.copy(shot.eye);
+        needsReframe = false;
+        lastFocusKey = 'globe';
       }
+      prevLook.copy(shot.look);
     }
 
     redraw();
@@ -656,11 +711,26 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     load,
     update,
     redraw,
+    /** 点视角按钮即恢复该视角的默认构图 —— 用户转乱了随时能一键归位。 */
     setTarget(next) {
       target = next;
-      userAdjusted = false;
-      lastFocusKey = '';
-      globeFramed = false;
+      needsReframe = true;
+    },
+    /** 当前机位距离占可用区间的比例（0=最近，1=最远），供缩放条回读。 */
+    zoomFraction() {
+      const d = camera.position.distanceTo(controls.target);
+      const lo = Math.max(1, controls.minDistance);
+      const hi = Math.max(lo * 1.001, controls.maxDistance);
+      return Math.min(1, Math.max(0, Math.log(d / lo) / Math.log(hi / lo)));
+    },
+    /** 缩放条驱动：按对数插值设定机位距离，方位保持不变。 */
+    setZoomFraction(f) {
+      const lo = Math.max(1, controls.minDistance);
+      const hi = Math.max(lo * 1.001, controls.maxDistance);
+      const d = lo * (hi / lo) ** Math.min(1, Math.max(0, f));
+      const dir = camera.position.clone().sub(controls.target);
+      if (dir.lengthSq() < 1e-12) return;
+      camera.position.copy(controls.target).addScaledVector(dir.normalize(), d);
     },
     resize,
     dispose() {

@@ -651,6 +651,26 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
 .cam-bar button:hover { color: var(--text); background: var(--surface); }
 .cam-bar button.is-on { color: #170a02; background: var(--data); font-weight: 600; }
 
+/* 画面右侧的竖直缩放条 —— 与滚轮 / 双指缩放双向同步 */
+.zoom-rail {
+  position: absolute; right: 18px; top: 50%; transform: translateY(-50%);
+  z-index: 12; display: flex; flex-direction: column; align-items: center; gap: 8px;
+  padding: 12px 8px; border-radius: 999px;
+  background: rgba(4, 7, 15, 0.55); backdrop-filter: blur(12px);
+  border: 1px solid var(--line);
+}
+.zoom-cap { font-size: 13px; color: var(--text-3); line-height: 1; user-select: none; }
+.zoom-rail input[type="range"] {
+  writing-mode: vertical-lr; direction: rtl;
+  width: 22px; height: 148px;
+}
+.zoom-rail input[type="range"]::-webkit-slider-runnable-track {
+  width: 4px; height: 100%;
+  background: rgba(255, 255, 255, 0.16);
+}
+.zoom-rail input[type="range"]::-webkit-slider-thumb { margin-top: 0; margin-left: -6px; }
+.zoom-rail input[type="range"]::-moz-range-track { width: 4px; background: rgba(255, 255, 255, 0.16); }
+
 .panel-toggle {
   position: absolute; right: 16px; bottom: 108px; z-index: 12;
   background: rgba(4, 7, 15, 0.6); backdrop-filter: blur(12px);
@@ -705,37 +725,37 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
 
 .timeline {
   position: absolute; left: 0; right: 0; bottom: 0; z-index: 15;
-  background: linear-gradient(180deg, transparent, rgba(3, 5, 12, 0.85) 42%);
-  padding: 26px 20px 16px;
-  display: flex; flex-direction: column; gap: 9px;
+  background: linear-gradient(180deg, transparent, rgba(3, 5, 12, 0.88) 38%);
+  padding: 18px 20px 14px;
+  display: flex; flex-direction: column; gap: 4px;
 }
-.tl-track { position: relative; height: 30px; cursor: pointer; }
-.tl-rail {
-  position: absolute; top: 13px; left: 0; right: 0; height: 4px;
-  background: rgba(255, 255, 255, 0.13); border-radius: 2px;
+/* 弧形进度条 —— 仿发射直播：中间一道弧串起全部节点，两端是一二级的圆环仪表 */
+.tl-svg {
+  display: block; width: 100%; height: clamp(84px, 11vw, 116px);
+  cursor: pointer; touch-action: none; overflow: visible;
 }
-.tl-prog {
-  position: absolute; top: 13px; left: 0; height: 4px;
-  background: linear-gradient(90deg, var(--ignite), var(--data)); border-radius: 2px;
+.tl-svg:focus-visible { outline: 2px solid var(--data); outline-offset: 4px; border-radius: 8px; }
+.tl-arc-bg {
+  fill: none; stroke: rgba(255, 255, 255, 0.15); stroke-width: 3; stroke-linecap: round;
 }
-.tl-head {
-  position: absolute; top: 7px; width: 16px; height: 16px; border-radius: 50%;
-  background: #fff; margin-left: -8px; pointer-events: none;
-  box-shadow: 0 0 0 3px rgba(255, 122, 47, 0.35), 0 2px 8px rgba(0, 0, 0, 0.7);
+.tl-arc-fill {
+  fill: none; stroke: var(--ignite); stroke-width: 3.5; stroke-linecap: round;
+}
+.tl-arc-head {
+  fill: #fff; stroke: rgba(255, 122, 47, 0.55); stroke-width: 4; pointer-events: none;
 }
 .tl-ev {
-  position: absolute; top: 9px; width: 2px; height: 12px; margin-left: -1px;
-  background: var(--text-3); border-radius: 1px; cursor: pointer;
+  fill: var(--text-3); cursor: pointer; transition: fill 0.15s ease, r 0.15s ease;
 }
-.tl-ev:hover, .tl-ev.is-near { background: var(--ignite); height: 18px; top: 6px; }
-.tl-ev::after {
-  content: attr(data-label); position: absolute; bottom: 20px; left: 50%;
-  transform: translateX(-50%); white-space: nowrap; font-size: 11px;
-  background: rgba(8, 11, 22, 0.95); border: 1px solid var(--line);
-  padding: 3px 8px; border-radius: 6px; opacity: 0; pointer-events: none;
-  transition: opacity 0.15s ease; color: var(--text);
+.tl-ev:hover { fill: #fff; }
+.tl-ev.is-near { fill: var(--ignite); }
+.tl-gauge-value {
+  fill: var(--text); font-family: var(--mono); font-size: 13px; font-weight: 600;
+  paint-order: stroke; stroke: rgba(3, 5, 12, 0.85); stroke-width: 3px;
 }
-.tl-ev:hover::after { opacity: 1; }
+.tl-gauge-name {
+  fill: var(--text-3); font-family: var(--sans); font-size: 11.5px; letter-spacing: 0.08em;
+}
 
 .tl-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .tl-btn {

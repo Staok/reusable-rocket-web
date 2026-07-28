@@ -152,19 +152,19 @@ byId('share-btn').addEventListener('click', async () => {
 
 // ── 相机 ────────────────────────────────────────────────────────────────
 
+/** 三个视角就够了。每个都是一条完整的故事线，不需要再多。 */
 const CAMERAS: Array<[CameraTarget, string]> = [
-  ['auto', '自动'],
-  ['stack', '上升箭体'],
   ['booster', '一级'],
   ['payload', '荷载'],
   ['globe', '全局'],
 ];
 
 const camBar = byId('cam-bar');
-const camButtons = CAMERAS.map(([key, label]) => {
-  const b = el('button', key === 'auto' ? 'is-on' : '', label);
+const camButtons = CAMERAS.map(([key, label], i) => {
+  const b = el('button', i === 0 ? 'is-on' : '', label);
   b.type = 'button';
   b.addEventListener('click', () => {
+    // 再点一次就是"恢复默认构图"，转乱了随时能归位
     scene?.setTarget(key);
     camButtons.forEach((other) => other.classList.toggle('is-on', other === b));
     // 暂停时任务时刻不再变化，applyTime 会走"时间没变"的快路径而只重绘相机阻尼，
@@ -174,6 +174,19 @@ const camButtons = CAMERAS.map(([key, label]) => {
   });
   camBar.appendChild(b);
   return b;
+});
+
+// ── 缩放条 ──────────────────────────────────────────────────────────────
+// 触控设备上双指缩放不总是好用，桌面端也未必人人想到滚轮，
+// 所以在画面右侧另给一条竖直的缩放条；它与滚轮/双指是双向同步的。
+const zoomSlider = byId<HTMLInputElement>('zoom-slider');
+let zoomFromUser = false;
+zoomSlider.addEventListener('input', () => {
+  zoomFromUser = true;
+  // 条子往上推是"拉近"，所以取反
+  scene?.setZoomFraction(1 - Number(zoomSlider.value) / 100);
+  replayCurrentTime();
+  zoomFromUser = false;
 });
 
 // ── 播放循环 ────────────────────────────────────────────────────────────
@@ -227,6 +240,10 @@ function frame(now: number) {
   last = now;
   if (byId('view-launch').classList.contains('is-active') && solution) {
     applyTime(timeline.tick(delta));
+    // 滚轮或双指缩放之后，把条子拨到对应位置 —— 两个入口说的是同一件事
+    if (scene && !zoomFromUser && document.activeElement !== zoomSlider) {
+      zoomSlider.value = String(Math.round((1 - scene.zoomFraction()) * 100));
+    }
   }
   requestAnimationFrame(frame);
 }

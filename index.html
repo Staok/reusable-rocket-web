@@ -291,6 +291,13 @@
 
       <div class="cam-bar" id="cam-bar"></div>
 
+      <div class="zoom-rail" aria-hidden="false">
+        <span class="zoom-cap">＋</span>
+        <input type="range" id="zoom-slider" min="0" max="100" value="70"
+               aria-label="画面缩放" orient="vertical" />
+        <span class="zoom-cap">－</span>
+      </div>
+
       <button class="panel-toggle" id="charts-toggle" title="遥测曲线">遥测</button>
       <aside class="charts" id="charts"></aside>
 

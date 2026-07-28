@@ -45,8 +45,6 @@ export interface Control {
   dir: Vec3;
 }
 
-export const COAST: Control = { throttle: 0, dir: [0, 0, 1] };
-
 /** 引力加速度 [m/s²]。 */
 export function gravityAccel(pos: Vec3): Vec3 {
   const r = norm(pos);

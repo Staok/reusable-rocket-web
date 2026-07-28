@@ -53,6 +53,8 @@ const BOOSTER_COLOR = '#ff7a2f';
 export interface ChartPanel {
   load(solution: MissionSolution): void;
   update(t: number): void;
+  /** 重新按当前实际尺寸绘制离屏缓存。 */
+  resize(): void;
 }
 
 export function createCharts(): ChartPanel {
@@ -207,5 +209,9 @@ export function createCharts(): ChartPanel {
   return {
     load,
     update,
+    // 面板藏着的时候 clientWidth 是 0，buildCache 会退回到 300 px 的兜底尺寸；
+    // 若窗口是在准备页上改的，回到发射页时缓存仍是按 300 px 画的，被拉伸到真实宽度。
+    // 所以切回发射页时要重新量一次。
+    resize: rebuildCaches,
   };
 }

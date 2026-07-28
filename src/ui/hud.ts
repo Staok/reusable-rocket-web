@@ -17,6 +17,8 @@ import { byId, distance, duration, el, km, mass, missionTime, pressure, speed } 
 export interface Hud {
   load(sol: MissionSolution): void;
   update(t: number): void;
+  /** 只推进按墙上时间计的动画（事件提示淡出），暂停时也要调。 */
+  tick(): void;
 }
 
 /** 一行「标签 — 数值」，返回可直接赋值的数值节点。 */
@@ -95,6 +97,8 @@ function buildBoosterPanel(root: HTMLElement) {
 
 /** 轨道要素只在真正出了大气层之后才值得显示 [m] */
 const ORBIT_READOUT_ALT = 90_000;
+/** 事件提示的停留时长 [ms] */
+const TOAST_MS = 3200;
 
 export function createHud(): Hud {
   const left = buildVehiclePanel(byId('hud-left'));
@@ -162,13 +166,20 @@ export function createHud(): Hud {
     // ── 事件提示 ────────────────────────────────────────────────────────
     if (event && event !== lastEvent) {
       lastEvent = event;
-      toastUntil = performance.now() + 3200;
+      toastUntil = performance.now() + TOAST_MS;
       toast.replaceChildren(
         el('b', undefined, event.label),
         el('span', undefined, event.detail),
       );
       toast.classList.add('is-on');
-    } else if (toastUntil && performance.now() > toastUntil) {
+    } else {
+      tick();
+    }
+  }
+
+  /** 提示的到期时间按墙上时间算，因此暂停时也必须推进。 */
+  function tick() {
+    if (toastUntil && performance.now() > toastUntil) {
       toast.classList.remove('is-on');
       toastUntil = 0;
     }
@@ -184,6 +195,7 @@ export function createHud(): Hud {
       rightRoot.style.display = trackActiveAt(next.booster, 0) ? '' : 'none';
     },
     update,
+    tick,
   };
 }
 

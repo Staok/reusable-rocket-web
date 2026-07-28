@@ -27,7 +27,12 @@ export interface Timeline {
 export function createTimeline(): Timeline {
   const root = byId('timeline');
 
+  // 时间轴是个真正的滑块，就该让辅助技术和键盘都能操作它
   const track = el('div', 'tl-track');
+  track.tabIndex = 0;
+  track.setAttribute('role', 'slider');
+  track.setAttribute('aria-label', '任务时间轴');
+  track.setAttribute('aria-valuemin', '0');
   const rail = el('div', 'tl-rail');
   const prog = el('div', 'tl-prog');
   const head = el('div', 'tl-head');
@@ -98,9 +103,12 @@ export function createTimeline(): Timeline {
 
     const current = currentEvent(events, time);
     const rate = effectiveSpeed();
+    // "快进中"只在真的在播的时候才成立 —— 暂停时钟停着还说快进，会让人以为卡住了
     phaseLabel.textContent = current
-      ? `${current.label}${speed === 0 && rate > 2 ? `　·　${rate.toFixed(0)}× 快进中` : ''}`
+      ? `${current.label}${playing && speed === 0 && rate > 2 ? `　·　${rate.toFixed(0)}× 快进中` : ''}`
       : '待发射';
+    track.setAttribute('aria-valuenow', time.toFixed(0));
+    track.setAttribute('aria-valuetext', `${missionTime(time)} ${current?.label ?? '待发射'}`);
     markers.forEach((m, i) => m.classList.toggle('is-near', events[i] === current));
   }
 
@@ -131,16 +139,23 @@ export function createTimeline(): Timeline {
 
   document.addEventListener('keydown', (e) => {
     if (byId('view-launch').classList.contains('is-active') === false) return;
-    const tag = (e.target as HTMLElement | null)?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    // 焦点落在任何可交互控件上时都不要抢键 —— 否则在相机按钮、速度按钮、
+    // 战报按钮上按空格会"既切换播放、又（在部分浏览器里）吞掉按钮自身的激活"，
+    // 用户永远得不到他按下去的那个动作。方向键同理。
+    const el0 = e.target as HTMLElement | null;
+    if (el0?.closest('input, textarea, select, button, a[href], [tabindex]:not([tabindex="-1"])')
+      && el0 !== track) return;
     if (e.code === 'Space') { e.preventDefault(); setPlaying(!playing); }
-    else if (e.key === 'ArrowLeft') seek(time - duration * 0.02);
-    else if (e.key === 'ArrowRight') seek(time + duration * 0.02);
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); seek(time - duration * 0.02); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); seek(time + duration * 0.02); }
+    else if (e.key === 'Home') { e.preventDefault(); seek(0); }
+    else if (e.key === 'End') { e.preventDefault(); seek(duration); }
   });
 
   return {
     load(sol) {
       duration = Math.max(1, sol.duration);
+      track.setAttribute('aria-valuemax', duration.toFixed(0));
       events = sol.events;
       time = 0;
       setSpeed(0);

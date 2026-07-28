@@ -61,11 +61,13 @@ describe('参数取舍的趋势', () => {
     expect(run('荷载 28 t', { payloadMass: 28000 }).orbitAchieved).toBe(false);
   });
 
-  it('着陆点火台数过多会因为节流不下去而停不住', () => {
+  it('着陆点火台数过多会因为节流不下去而被自己推上天', () => {
     const one = run('着陆 1 台', { s1LandingEngines: 1 });
     const three = run('着陆 3 台', { s1LandingEngines: 3 });
     expect(one.stage1.success).toBe(true);
     expect(three.stage1.success).toBe(false);
-    expect(three.stage1.touchdownSpeed).toBeGreaterThan(one.stage1.touchdownSpeed);
+    // 失败的机制必须是"推不下去"而不是别的什么 —— 这正是这个参数存在的意义。
+    // 三台发动机即使收到节流下限，推力仍大于空箭重量，箭体被自己顶回天上。
+    expect(three.stage1.reason).toContain('推离地面');
   });
 });

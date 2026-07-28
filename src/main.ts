@@ -67,6 +67,7 @@ function showView(name: 'prep' | 'launch') {
   }
   if (name === 'launch') {
     scene?.resize();
+    charts.resize();
     timeline.setPlaying(true);
   }
   window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
@@ -84,7 +85,14 @@ for (const tab of Array.from(document.querySelectorAll<HTMLButtonElement>('.tab'
 /** 让浏览器有机会把遮罩画出来。用定时器而非 rAF：页面不可见时 rAF 不触发。 */
 const yieldToPaint = () => new Promise<void>((r) => window.setTimeout(r, 30));
 
+/** 正在解算中。三处入口都能触发发射，必须挡住重入。 */
+let solving = false;
+
 async function launch() {
+  // 没有这道闸的话，在 three.js 下载完成之前连点两次「发射！」会走两遍
+  // `if (!scene)` 分支，于是同一张 canvas 上建起两个 WebGLRenderer，
+  // 先建的那个成为孤儿却仍占着同一个 GL 上下文；整条解算与加载也会跑两遍。
+  if (solving) return;
   if (!dirty && solution) {
     showView('launch');
     timeline.seek(0);
@@ -92,6 +100,7 @@ async function launch() {
     return;
   }
 
+  solving = true;
   const overlay = el('div', 'solving', '正在解算整条弹道…');
   document.body.appendChild(overlay);
   try {
@@ -103,23 +112,29 @@ async function launch() {
     }
     await yieldToPaint();
 
-    solution = solveMission(buildVehicle(params));
+    const next = solveMission(buildVehicle(params));
+    // 先把各视图装载完再认账。提前把 dirty 置 false 的话，一旦装载中途抛异常，
+    // 下一次点发射会走"没脏、直接回放"的快路径，落到一个根本没加载的场景上。
+    scene.load(next);
+    timeline.load(next);
+    hud.load(next);
+    charts.load(next);
+    solution = next;
     dirty = false;
-    scene.load(solution);
-    timeline.load(solution);
-    hud.load(solution);
-    charts.load(solution);
     report.hide();
     lastApplied = NaN;
     showView('launch');
-    toast(`解算完成，用时 ${solution.report.solveMs.toFixed(0)} ms`);
+    toast(`解算完成，用时 ${next.report.solveMs.toFixed(0)} ms`);
   } catch (err) {
     console.error(err);
     toast('解算失败，请检查参数');
   } finally {
+    solving = false;
     overlay.remove();
   }
 }
+
+byId('brand').addEventListener('click', () => showView('prep'));
 
 byId('launch-btn').addEventListener('click', () => void launch());
 byId('hero-launch').addEventListener('click', () => void launch());
@@ -150,6 +165,10 @@ const camButtons = CAMERAS.map(([key, label]) => {
   b.addEventListener('click', () => {
     scene?.setTarget(key);
     camButtons.forEach((other) => other.classList.toggle('is-on', other === b));
+    // 暂停时任务时刻不再变化，applyTime 会走"时间没变"的快路径而只重绘相机阻尼，
+    // 新选的焦点永远得不到应用 —— 而播放结束自动暂停、战报弹出的那一刻，
+    // 恰恰是用户最想换个视角看看的时候。这里强制重新投影一次。
+    replayCurrentTime();
   });
   camBar.appendChild(b);
   return b;
@@ -169,7 +188,10 @@ function applyTime(t: number) {
 
   // 暂停或播放结束后时间不再变化。此时相机仍需响应用户拖动，
   // 但 HUD、曲线、飞行体位姿都不必重算 —— 否则会白烧一整帧的 CPU 与一次 WebGL 绘制。
+  // 唯一还必须推进的是事件提示的淡出计时：它按墙上时间而非任务时间到期，
+  // 少了这一步，最后一条提示会和战报一起永远挂在屏幕上。
   if (unchanged) {
+    hud.tick();
     scene?.redraw();
     return;
   }
@@ -190,6 +212,14 @@ function applyTime(t: number) {
   }
 }
 
+/** 强制把"当前时刻"重新投影一次 —— 暂停时改变了视图配置就得靠它生效。 */
+function replayCurrentTime() {
+  if (!Number.isFinite(lastApplied)) return;
+  const t = lastApplied;
+  lastApplied = NaN;
+  applyTime(t);
+}
+
 function frame(now: number) {
   const delta = Math.min(0.25, (now - last) / 1000);
   last = now;
@@ -201,6 +231,9 @@ function frame(now: number) {
 
 timeline.onSeek(applyTime);
 window.addEventListener('resize', () => scene?.resize());
+// 打开遥测面板时曲线只画进离屏缓存，贴到可见画布是 update() 干的活；
+// 暂停时 update 不跑，于是四张图会一直空着，直到用户去拖一下时间轴。
+byId('charts-toggle').addEventListener('click', replayCurrentTime);
 
 // ── 提示条 ──────────────────────────────────────────────────────────────
 

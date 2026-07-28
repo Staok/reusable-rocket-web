@@ -151,6 +151,8 @@ const MAX_HOVER_WAIT = 18;
 const TERMINAL_REF_ALT = 1500;
 /** 点火高度相对理论最小值的安全裕度 */
 const IGNITION_MARGIN = 1.7;
+/** 制动前馈在剖面附近平滑投入的速度带宽 [m/s]，用来消除末段的油门抖动 */
+const FEEDFORWARD_BLEND = 4;
 
 /**
  * 横向制导模式。
@@ -167,9 +169,24 @@ export type LateralMode = 'full' | 'velocity';
 export const terminalDescentSpeed = (mass: number, stage: Stage, gLocal = G0): number =>
   Math.sqrt((2 * mass * gLocal) / (density(TERMINAL_REF_ALT) * RETRO_DRAG_CD * stage.dragArea));
 
-/** 从终端速度刹停所需的落差 [m]：高于它点火没有意义，气动减速是免费的。 */
-export function aeroBrakingCeiling(mass: number, gLocal: number, aNet: number, stage: Stage) {
-  const v = terminalDescentSpeed(mass, stage, gLocal);
+/**
+ * 从终端速度刹停所需的落差 [m]：高于它点火没有意义，气动减速是免费的。
+ *
+ * 用**当前**质量而非烧完时的质量来估算减速能力，是有意为之的保守选择：
+ * 那份"烧到最后才有"的减速能力，在点火之初根本拿不出来。两种更激进的写法都实测过 ——
+ * 按末质量算点火高度降到 4.5 km、着地 211 m/s；按全程均值算降到 13.8 km、
+ * 着地 146 m/s 且推进剂烧光。恒加速度剖面本就不理解大气，IGNITION_MARGIN 这个
+ * 系数承担了很大一部分标定作用，动它要连着整条下降段一起重新验证。
+ *
+ * 附带说明一个会被质疑的现象：默认构型的着陆点火发生在三十几公里高处，
+ * 而真实猎鹰 9 是在五公里上下。差别不在这条公式，而在质量 —— 本模型不建模栅格舵，
+ * 横向修正全靠发动机，回收预留因此高达 15%，箭体在着陆段比真实一级重得多，
+ * 自然必须更早开始制动。这与 README 里「无栅格舵气动操纵」那条简化是同一件事。
+ */
+export function aeroBrakingCeiling(body: BodyState, stage: Stage, gLocal: number): number {
+  const thrust = thrustAt(stage, TERMINAL_REF_ALT, stage.landingEngines) * BRAKING_THROTTLE;
+  const aNet = Math.max(0.5, thrust / body.mass - gLocal);
+  const v = terminalDescentSpeed(body.mass, stage, gLocal);
   return ((v * v) / (2 * aNet)) * IGNITION_MARGIN + FLARE_ALT;
 }
 
@@ -211,7 +228,7 @@ export function landingControl(
   // 但箭体尾部朝前、栅格舵展开，穿过稠密大气后必然收敛到终端速度（两百多 m/s），
   // 这段减速是免费的。只有当高度逼近"从终端速度刹停所需的距离"时点火才有意义 ——
   // 这正是真实一级在五公里上下才点着陆发动机的原因。
-  if (alt > aeroBrakingCeiling(body.mass, gLocal, aNet, stage)) {
+  if (alt > aeroBrakingCeiling(body, stage, gLocal)) {
     return { throttle: 0, dir: up };
   }
 
@@ -242,29 +259,34 @@ export function landingControl(
     vTarget = Math.max(vTarget, -alt / Math.max(2, Math.min(MAX_HOVER_WAIT, settle)));
   }
 
-  // 前馈只在"确实落得不比剖面慢"时投入。
-  // 若无条件加上 aNet，控制律 aVert = g + aNet + K·(vTarget − vUp) 会在
-  //   vUp = vTarget + aNet/K
-  // 处出现一个**稳定平衡点**，而这个速度是正的 —— 箭体推力恰好等于重力，
-  // 停在几十米高处缓慢上升，一直烧到推进剂耗尽再自由落体砸下去。
-  // 落在剖面上方时正确的动作是收油门让它掉回剖面，这也正是真实"悬停杀速"的样子：
-  // 宁可迟一点点火，也绝不提前把速度杀到零。
-  const aVert = gLocal + (braking && vUp <= vTarget ? aNet : 0)
-    + VERTICAL_GAIN * (vTarget - vUp);
-  if (aVert <= 0) return { throttle: 0, dir: up };
-
   // —— 横向通道：零脱靶量（ZEM/ZEV）制导 a = 6·e/t² − 4·v/t ——
   // 这条律同时把水平位置和水平速度收敛到零，而且天然理解"我离着陆场还有
   // 五十公里，但我正以 1.2 km/s 朝它飞去" —— 此时它命令的是减速而不是加速。
   // 换成看当前位置偏差的 PD 就会在下降初期猛推，反而把弹道打歪。
+  // 横向先算：即便垂直通道要求关机，姿态也应当继续朝着着陆场修正 —— 相位机在
+  // "已点火但制导要求关机"时会把油门压到节流下限，那段被迫的燃烧不该白烧。
   const aLatRaw = mode === 'full'
     ? lincomb(toPad, 6 / (timeToGo * timeToGo), lateralVel, -4 / timeToGo)
     : scale(lateralVel, -4 / timeToGo);
   const latMag = norm(aLatRaw);
   const aLat = latMag > latCap ? scale(aLatRaw, latCap / latMag) : aLatRaw;
 
+  // 前馈只在"确实落得不比剖面慢"时投入。
+  // 若无条件加上 aNet，控制律 aVert = g + aNet + K·(vTarget − vUp) 会在
+  //   vUp = vTarget + aNet/K
+  // 处出现一个**稳定平衡点**，而这个速度是正的 —— 箭体推力恰好等于重力，
+  // 停在几十米高处缓慢上升，一直烧到推进剂耗尽再自由落体砸下去。
+  // 落在剖面上方时正确的动作是收油门让它掉回剖面。
+  // 投入比例在剖面附近平滑过渡：硬开关会让油门在末段来回跳半档。
+  const feedForward = braking
+    ? aNet * Math.max(0, Math.min(1, (vTarget - vUp) / FEEDFORWARD_BLEND + 1))
+    : 0;
+  const aVert = gLocal + feedForward + VERTICAL_GAIN * (vTarget - vUp);
+
   // —— 合成并钳制倾角 ——
-  const dir = clampTilt(lincomb(up, aVert, aLat, 1), up, g.maxLandingTilt);
+  // 即使 aVert ≤ 0（要求关机），也要给出一个含横向修正的姿态供上层使用
+  const dir = clampTilt(lincomb(up, Math.max(aVert, 0.1), aLat, 1), up, g.maxLandingTilt);
+  if (aVert <= 0) return { throttle: 0, dir };
   // 倾斜后垂直分量被削弱，按余弦补偿油门，保证垂直减速量不打折
   const required = aVert / Math.max(0.25, dot(dir, up));
   return { throttle: clampThrottle(stage, required / maxAccel), dir };

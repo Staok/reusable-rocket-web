@@ -34,16 +34,23 @@ function makeRange(spec: ParamSpec, value: number): HTMLInputElement {
 }
 
 function makeSwitch(spec: ParamSpec, value: number, onChange: (v: number) => void) {
-  const wrap = el('label', `switch${value >= 0.5 ? ' is-on' : ''}`);
+  // 用带 role="switch" 的按钮而不是纯 <label>：后者不可聚焦、不响应键盘，
+  // 「回收二级」「地球自转」这两个参数会对只用键盘的人完全不可达。
+  const wrap = el('button', `switch${value >= 0.5 ? ' is-on' : ''}`);
+  wrap.type = 'button';
+  wrap.setAttribute('role', 'switch');
+  wrap.setAttribute('aria-checked', String(value >= 0.5));
+  wrap.setAttribute('aria-label', spec.label);
   wrap.append(el('span', 'switch-track'), el('span', 'switch-text', formatParam(spec.key, value)));
-  wrap.addEventListener('click', (e) => {
-    e.preventDefault();
+  wrap.addEventListener('click', () => {
     onChange(wrap.classList.contains('is-on') ? 0 : 1);
   });
   return {
     node: wrap,
     sync(v: number) {
-      wrap.classList.toggle('is-on', v >= 0.5);
+      const on = v >= 0.5;
+      wrap.classList.toggle('is-on', on);
+      wrap.setAttribute('aria-checked', String(on));
       wrap.lastElementChild!.textContent = formatParam(spec.key, v);
     },
   };
@@ -114,8 +121,14 @@ function makeInput(
   num.step = String(spec.step);
   num.value = host.get(key).toFixed(spec.digits);
   num.setAttribute('aria-label', `${spec.label} 数值输入`);
-  // 输入过程中不打断用户，只在提交或失焦时校正到合法值
-  const commit = () => host.set(key, clampParam(key, Number(num.value)));
+  // 输入过程中不打断用户，只在提交或失焦时校正到合法值。
+  // 校正后必须**主动写回输入框**：host.set 在值没变时会提前返回（例如输入 10049
+  // 被步长对齐回 10000），刷新链条整条不跑，输入框就会一直显示一个不存在的参数值。
+  const commit = () => {
+    const v = clampParam(key, Number(num.value));
+    host.set(key, v);
+    num.value = v.toFixed(spec.digits);
+  };
   num.addEventListener('change', commit);
   num.addEventListener('blur', commit);
   num.addEventListener('keydown', (e) => { if (e.key === 'Enter') commit(); });

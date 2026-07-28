@@ -10,7 +10,7 @@
 
 import { G0 } from './constants';
 import {
-  COAST, airRelativeVelocity, dynamicPressure, gravityAccel, rk4Step, throttleForBurn,
+  airRelativeVelocity, dynamicPressure, gravityAccel, rk4Step, throttleForBurn,
   RETRO_DRAG_CD, type BodyForces, type BodyState, type Control,
 } from './dynamics';
 import {
@@ -317,6 +317,13 @@ function propagate(start: BodyState, t0: number, opt: PropagateOptions): Propaga
   return finish('timeout');
 }
 
+/**
+ * 无动力滑行时的指令。油门为零，但方向仍要给一个有意义的值：
+ * 渲染层靠它摆箭体姿态，用一个常量哨兵（+Z）会让上面级在整个轨道段都指着北天极。
+ * 滑行时箭体顺航向，与真实弹道姿态一致。
+ */
+const coasting = (b: BodyState): Control => ({ throttle: 0, dir: normalize(b.vel) });
+
 const ascentForces = (stage: Stage, omega: number): BodyForces => ({
   stage, engines: stage.engineCount, dragArea: stage.dragArea, dragCd: stage.dragCd, omega,
 });
@@ -441,7 +448,7 @@ function solveAscent(
   // —— 关机后短暂滑行，然后级间分离 ——
   const toSep = propagate(ascent1.body, ascent1.t, {
     forces: f1,
-    control: () => COAST,
+    control: coasting,
     stop: (_b, t) => (t >= ascent1.t + MECO_TO_SEPARATION ? 'sep' : null),
     maxDuration: MECO_TO_SEPARATION,
     track: stackTrack,
@@ -467,7 +474,7 @@ function solveAscent(
   // —— 分离后滑行到二级点火 ——
   let r = propagate(upper, sepTime, {
     forces: f2,
-    control: () => COAST,
+    control: coasting,
     stop: (_b, t) => (t >= sepTime + SEPARATION_TO_IGNITION ? 'ignite' : null),
     maxDuration: SEPARATION_TO_IGNITION,
     track: upperTrack,
@@ -481,14 +488,29 @@ function solveAscent(
 
   // —— 二级动力飞行：抬远地点，途中抛整流罩 ——
   const s2Reserve = v.stage2.propellantRecovery;
-  const burnToApoapsis = (from: BodyState, t0: number, hasFairing: boolean): PropagateResult =>
+
+  /** 整流罩还在不在。抛罩可能发生在动力段，也可能发生在滑行段。 */
+  let hasFairing = v.fairingMass > 0;
+  const jettisonFairing = (body: BodyState, at: number): BodyState => {
+    hasFairing = false;
+    events.push({
+      t: at, key: 'fairing', label: '抛整流罩',
+      detail: `甩掉 ${(v.fairingMass / 1000).toFixed(1)} t 死重`,
+    });
+    return { ...body, mass: body.mass - v.fairingMass };
+  };
+  const fairingDue = (b: BodyState): boolean =>
+    hasFairing && altitudeOf(b.pos) >= v.fairingJettisonAlt;
+
+  const burnToApoapsis = (from: BodyState, t0: number): PropagateResult =>
     propagate(from, t0, {
       forces: f2,
       control: (b) => ({ throttle: 1, dir: stage2AscentDirection(b.pos, b.vel, g) }),
       stop: (b) => {
         if (b.propellant <= s2Reserve + 1e-6) return 'depleted';
+        // 抛罩排在远地点判据之前：两者同一步内一起越过时，先甩掉死重才是对的
+        if (fairingDue(b)) return 'fairing';
         if (orbitElements(b.pos, b.vel).apoapsisAlt >= g.targetOrbitAlt) return 'apoapsis-set';
-        if (hasFairing && altitudeOf(b.pos) >= v.fairingJettisonAlt) return 'fairing';
         if (altitudeOf(b.pos) < 0) return 'crash';
         return null;
       },
@@ -496,14 +518,10 @@ function solveAscent(
       track: upperTrack,
     });
 
-  r = burnToApoapsis(upper, r.t, v.fairingMass > 0);
-  if (r.reason === 'fairing') {
-    upper = { ...r.body, mass: r.body.mass - v.fairingMass };
-    events.push({
-      t: r.t, key: 'fairing', label: '抛整流罩',
-      detail: `甩掉 ${(v.fairingMass / 1000).toFixed(1)} t 死重`,
-    });
-    r = burnToApoapsis(upper, r.t, false);
+  r = burnToApoapsis(upper, r.t);
+  while (r.reason === 'fairing') {
+    upper = jettisonFairing(r.body, r.t);
+    r = burnToApoapsis(upper, r.t);
   }
   upper = r.body;
 
@@ -516,17 +534,26 @@ function solveAscent(
   });
 
   // —— 滑行到远地点 ——
-  const coast = propagate(upper, r.t, {
-    forces: f2,
-    control: () => COAST,
-    stop: (b) => {
-      if (dot(b.vel, normalize(b.pos)) <= 0) return 'apoapsis';
-      if (altitudeOf(b.pos) < 0) return 'crash';
-      return null;
-    },
-    maxDuration: 3000,
-    track: upperTrack,
-  });
+  // 抛罩高度设得比关机高度还高时（例如 130 km，而远地点在 105 km 处就已定标），
+  // 整流罩只能在这一段抛掉。少了这条，它会被一路背进轨道。
+  const coastToApoapsis = (from: BodyState, t0: number): PropagateResult =>
+    propagate(from, t0, {
+      forces: f2,
+      control: coasting,
+      stop: (b) => {
+        if (fairingDue(b)) return 'fairing';
+        if (dot(b.vel, normalize(b.pos)) <= 0) return 'apoapsis';
+        if (altitudeOf(b.pos) < 0) return 'crash';
+        return null;
+      },
+      maxDuration: 3000,
+      track: upperTrack,
+    });
+
+  let coast = coastToApoapsis(upper, r.t);
+  while (coast.reason === 'fairing') {
+    coast = coastToApoapsis(jettisonFairing(coast.body, coast.t), coast.t);
+  }
   upper = coast.body;
   if (coast.reason === 'crash') {
     return abort(coast.t, upper, '任务失败', '弹道未能出大气层');
@@ -560,7 +587,10 @@ function solveAscent(
   upper = circ.body;
 
   const orbit = orbitElements(upper.pos, upper.vel);
-  const orbitAchieved = orbit.periapsisAlt >= Math.min(140_000, g.targetOrbitAlt);
+  // 判"入轨"要同时满足两件事：轨道确实是闭合且不会立刻衰减的（近地点高于 140 km），
+  // 以及它确实是**用户要的那条轨道**。只用 140 km 作门槛的话，请求 210 km 却只
+  // 达成 160×167 km 也会被判成功 —— 差了 24% 还宣称达标，说不过去。
+  const orbitAchieved = orbit.periapsisAlt >= Math.max(140_000, g.targetOrbitAlt * 0.85);
   events.push({
     t: circ.t,
     key: orbitAchieved ? 'orbit' : 'orbit-fail',
@@ -573,18 +603,32 @@ function solveAscent(
   // —— 部署荷载 ——
   const toDeploy = propagate(upper, circ.t, {
     forces: f2,
-    control: () => COAST,
+    control: coasting,
     stop: (_b, t) => (t >= circ.t + ORBIT_TO_DEPLOY ? 'deploy' : null),
     maxDuration: ORBIT_TO_DEPLOY,
     track: upperTrack,
   });
   upper = toDeploy.body;
 
-  // 荷载的轨迹由顶层的在轨滑行 propagate 记录，它的首帧就在部署时刻，无需在此额外记一次
+  // 荷载的轨迹由顶层的在轨滑行 propagate 记录，它的首帧就在部署时刻，无需在此额外记一次。
+  // 分离弹簧给一个小推力把两者推开：不给的话荷载与二级会永远重合在同一点上，
+  // 三维回放里"荷载部署"这个事件看不出任何变化。动量守恒，二级反向获得相应速度。
+  const { up: deployUp } = enuFrame(upper.pos);
+  const upperMassAfter = upper.mass - v.payloadMass;
   const payload: BodyState = {
-    pos: upper.pos, vel: upper.vel, mass: v.payloadMass, propellant: 0,
+    pos: upper.pos,
+    vel: lincomb(upper.vel, 1, deployUp, DEPLOY_SEPARATION_SPEED),
+    mass: v.payloadMass,
+    propellant: 0,
   };
-  upper = { ...upper, mass: upper.mass - v.payloadMass };
+  upper = {
+    ...upper,
+    mass: upperMassAfter,
+    vel: upperMassAfter > 0
+      ? lincomb(upper.vel, 1, deployUp,
+        (-DEPLOY_SEPARATION_SPEED * v.payloadMass) / upperMassAfter)
+      : upper.vel,
+  };
   events.push({
     t: toDeploy.t, key: 'deploy', label: '荷载部署',
     detail: `${(v.payloadMass / 1000).toFixed(1)} t 有效载荷释放`,
@@ -638,7 +682,7 @@ interface DescentOptions {
  */
 function runDescent(
   input: DescentInput, g: GuidanceConfig, opt: DescentOptions,
-): { body: BodyState; t: number; timedOut: boolean } {
+): { body: BodyState; t: number; reason: string } {
   const { stage, padEcef, omega } = input;
   // 三段点火各有各的台数：反推掉头要大推力（全部），再入减速点几台，着陆只点一台。
   // 真实猎鹰 9 正是这样作业的 —— 若再入也点满 9 台，每秒会烧掉 2.5 t 推进剂，
@@ -687,7 +731,7 @@ function runDescent(
   });
   body = toReentry.body;
   t = toReentry.t;
-  if (toReentry.reason === 'ground') return { body, t, timedOut: false };
+  if (toReentry.reason === 'ground') return { body, t, reason: 'ground' };
 
   // —— 再入减速点火 ——
   const reentryStart = t;
@@ -719,21 +763,31 @@ function runDescent(
   // 既没有那么多点火剂，姿态也扛不住。若允许来回熄火，制导律会用"脉冲悬停"变相
   // 突破节流下限 —— 于是"着陆点火台数太多、节流不下去就停不住"这条真实约束会凭空消失。
   const descentStart = t;
-  let ignited = false;
+  let ignitionAlt = Infinity;
   const descent = propagate(body, t, {
     forces: landForces,
     control: (b, tt) => {
       const padAt = ecefToEci(padEcef, tt, omega);
       const c = landingControl(b, padAt, stage, g, omega, opt.lateral);
       if (c.throttle > 0) {
-        ignited = true;
+        if (ignitionAlt === Infinity) ignitionAlt = altitudeOf(b.pos);
         return c;
       }
-      // 已点火却被要求关机：只能收到节流下限，收不下去就只好推着箭体往上飘
-      if (ignited && b.propellant > 0) return { throttle: stage.throttleMin, dir: c.dir };
+      // 已点火却被要求关机：只能收到节流下限（收不下去就只好推着箭体往上飘）。
+      // 姿态沿用制导给的方向 —— 它已经含着横向修正，退化成纯铅垂等于白烧这一段。
+      if (ignitionAlt < Infinity && b.propellant > 0) {
+        return { throttle: stage.throttleMin, dir: c.dir };
+      }
       return { throttle: 0, dir: retrogradeDirection(b.pos, b.vel, omega) };
     },
-    stop: (b) => (altitudeOf(b.pos) <= 0 ? 'ground' : null),
+    stop: (b) => {
+      if (altitudeOf(b.pos) <= 0) return 'ground';
+      // 节流下限推力大于重量时，上面那条"点着了就不能熄火"会把箭体一路顶回天上 ——
+      // 实测能飞到几百公里再落回来。这不是需要积分下去的弹道，而是一次已经确定的
+      // 着陆失败：及时收手并如实上报，比跑满 1200 s 再交出一个悬在空中的末帧诚实。
+      if (altitudeOf(b.pos) > ignitionAlt + RUNAWAY_CLIMB) return 'pushed-up';
+      return null;
+    },
     maxDuration: 1200,
     track,
   });
@@ -752,7 +806,7 @@ function runDescent(
     }
   }
 
-  return { body: descent.body, t: descent.t, timedOut: descent.reason === 'timeout' };
+  return { body: descent.body, t: descent.t, reason: descent.reason };
 }
 
 /** 只消除水平速度、不追位置时，箭体自然停住的地固系落点。 */
@@ -761,6 +815,10 @@ function naturalLandingSite(input: DescentInput, g: GuidanceConfig): Vec3 {
   return surfaceEcef(r.body.pos, r.t, input.omega);
 }
 
+/** 着陆点火后爬升超过这个高度即判定为"被自己推上天"，停止积分 [m]。 */
+const RUNAWAY_CLIMB = 3000;
+/** 荷载分离弹簧给出的相对速度 [m/s]，真实任务是这个量级。 */
+const DEPLOY_SEPARATION_SPEED = 0.5;
 /** 打靶收敛判据：落点偏差落到场坪半径的这个比例即可收手。 */
 const SHOOTING_TOLERANCE = 0.2;
 /** 打靶迭代上限，防止病态参数下死循环。 */
@@ -814,7 +872,14 @@ function solveDescent(
   input: DescentInput, g: GuidanceConfig, track: Track, events: MissionEvent[],
 ): LandingReport {
   const r = runDescent(input, g, { lateral: 'full', rec: { track, events } });
-  if (r.timedOut) return noSuccess('下降段超时，未能抵达地面', true);
+  if (r.reason === 'pushed-up') {
+    return noSuccess(
+      '着陆点火后推力收不到重量以下，箭体被自己推离地面 —— '
+      + '减少着陆点火台数，或降低发动机的最小节流',
+      true,
+    );
+  }
+  if (r.reason === 'timeout') return noSuccess('下降段超时，未能抵达地面', true);
   return finishLanding(r.body, r.t, input, g, events, track);
 }
 
@@ -872,7 +937,7 @@ function solveStage2Recovery(
   // 在轨滑行拉开与荷载的距离
   let r = propagate(start, t0, {
     forces: coastForces,
-    control: () => COAST,
+    control: coasting,
     stop: (_b, t) => (t >= t0 + DEPLOY_TO_DEORBIT ? 'done' : null),
     maxDuration: DEPLOY_TO_DEORBIT,
     track,
@@ -971,7 +1036,7 @@ export function solveMission(vehicle: Vehicle): MissionSolution {
       // 不回收：让二级在轨滑行，保证时间轴上仍能看到它
       propagate(deploy.body, deploy.t, {
         forces: recoveryForces(vehicle.stage2, omega, vehicle.stage2.engineCount),
-        control: () => COAST,
+        control: coasting,
         stop: (b) => (altitudeOf(b.pos) <= 0 ? 'ground' : null),
         maxDuration: 2500,
         track: upper,
@@ -979,7 +1044,7 @@ export function solveMission(vehicle: Vehicle): MissionSolution {
     }
     propagate(deploy.payload, deploy.t, {
       forces: inertForces(omega),
-      control: () => COAST,
+      control: coasting,
       stop: (b) => (altitudeOf(b.pos) <= 0 ? 'ground' : null),
       maxDuration: Math.max(2500, lastTime(upper) - deploy.t + 200),
       track: payload,

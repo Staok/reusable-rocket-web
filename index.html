@@ -10,10 +10,12 @@
 <body>
 
 <header class="topbar">
-  <a class="brand" href="#prep">
+  <!-- 不能用 <a href="#prep">：地址栏的 hash 是参数分享链接，跳锚点会把它冲掉，
+       刷新后 35 个参数全部回到默认值 —— 用户辛苦调的构型就这么没了。 -->
+  <button class="brand" id="brand" type="button">
     <span class="brand-mark">▲</span>
     <span class="brand-text">可回收火箭 <em>全程飞行模拟</em></span>
-  </a>
+  </button>
   <nav class="tabs" id="tabs">
     <button class="tab is-active" data-view="prep">准备</button>
     <button class="tab tab-launch" data-view="launch">发射！</button>

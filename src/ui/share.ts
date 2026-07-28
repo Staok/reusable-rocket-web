@@ -27,6 +27,9 @@ export function decodeParams(hash: string): Params | null {
   for (const pair of raw.split('&')) {
     const [k, v] = pair.split('=');
     if (!KEYS.has(k)) continue;
+    // 空值要当作"没给"，不能落到 Number('') === 0 上 ——
+    // 那会让 `#payloadMass=` 悄悄把荷载钉死在最小值
+    if (v === undefined || v.trim() === '') continue;
     const num = Number(v);
     if (!Number.isFinite(num)) continue;
     out[k] = clampParam(k as ParamKey, num);

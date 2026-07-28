@@ -22,7 +22,7 @@ function fly(name: string, overrides: Partial<Params> = {}): MissionSolution {
     + `（偏差 ${r.stage1.missDistance.toFixed(1)} m，着地 ${r.stage1.touchdownSpeed.toFixed(2)} m/s，`
     + `余料 ${(r.stage1.propellantLeft / 1000).toFixed(1)} t）\n`
     + `二级  ${r.stage2.attempted ? (r.stage2.success ? '✔' : '✘') : '—'} ${r.stage2.reason}\n`
-    + `时长  ${r.duration.toFixed(0)} s`,
+    + `时长  ${sol.duration.toFixed(0)} s`,
   );
   return sol;
 }

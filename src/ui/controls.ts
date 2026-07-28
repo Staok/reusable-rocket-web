@@ -72,50 +72,92 @@ export interface Control {
   sync(): void;
 }
 
+/** 与数字输入框配套的滑块 —— 只有 number 类参数才需要 */
+interface NumberInputs {
+  numberBox?: HTMLElement;
+}
+
 /**
- * 首页「主要参数」卡片：标题 + 当前值 + 控件 + 说明。
+ * 按参数种类生成输入控件。三种形态（滑块 / 开关 / 单选）的分派只写在这里，
+ * 首页卡片与弹窗行都复用它，各自只负责外层容器与标签排布。
  */
+function makeInput(
+  spec: ParamSpec, host: ControlHost, opts: { withNumberBox: boolean },
+): { nodes: HTMLElement[]; sync: () => void } & NumberInputs {
+  const key = spec.key;
+
+  if (spec.kind === 'toggle') {
+    const sw = makeSwitch(spec, host.get(key), (v) => host.set(key, v));
+    return { nodes: [sw.node], sync: () => sw.sync(host.get(key)) };
+  }
+  if (spec.kind === 'choice') {
+    const seg = makeSegment(spec, host.get(key), (v) => host.set(key, v));
+    return { nodes: [seg.node], sync: () => seg.sync(host.get(key)) };
+  }
+
+  const range = makeRange(spec, host.get(key));
+  range.addEventListener('input', () => host.set(key, clampParam(key, Number(range.value))));
+  if (!opts.withNumberBox) {
+    return {
+      nodes: [range],
+      sync: () => {
+        range.value = String(host.get(key));
+        paintRange(range);
+      },
+    };
+  }
+
+  const num = el('input');
+  num.type = 'number';
+  num.min = String(spec.min);
+  num.max = String(spec.max);
+  num.step = String(spec.step);
+  num.value = host.get(key).toFixed(spec.digits);
+  num.setAttribute('aria-label', `${spec.label} 数值输入`);
+  // 输入过程中不打断用户，只在提交或失焦时校正到合法值
+  const commit = () => host.set(key, clampParam(key, Number(num.value)));
+  num.addEventListener('change', commit);
+  num.addEventListener('blur', commit);
+  num.addEventListener('keydown', (e) => { if (e.key === 'Enter') commit(); });
+
+  return {
+    nodes: [range, num],
+    numberBox: num,
+    sync: () => {
+      const v = host.get(key);
+      range.value = String(v);
+      paintRange(range);
+      // 正在输入时不要把用户敲的字改掉
+      if (document.activeElement !== num) num.value = v.toFixed(spec.digits);
+    },
+  };
+}
+
+/** 首页「主要参数」卡片：标题 + 当前值 + 控件 + 说明。 */
 export function primaryField(key: ParamKey, host: ControlHost): Control {
   const spec = PARAM_BY_KEY[key];
   const card = el('div', 'field');
   const head = el('div', 'field-head');
   head.append(el('span', 'field-label', spec.label));
-  const valueNode = el('span', 'field-value', formatParam(key, host.get(key)));
-  head.appendChild(valueNode);
+  // 开关与单选自身就显示当前值，不需要右上角的数值
+  const valueNode = spec.kind === 'toggle' || spec.kind === 'choice'
+    ? null
+    : head.appendChild(el('span', 'field-value'));
   card.appendChild(head);
 
-  let sync: () => void;
+  const input = makeInput(spec, host, { withNumberBox: false });
+  card.append(...input.nodes, el('p', 'field-hint', spec.hint));
 
-  if (spec.kind === 'toggle') {
-    const sw = makeSwitch(spec, host.get(key), (v) => host.set(key, v));
-    card.appendChild(sw.node);
-    valueNode.remove();
-    sync = () => sw.sync(host.get(key));
-  } else if (spec.kind === 'choice') {
-    const seg = makeSegment(spec, host.get(key), (v) => host.set(key, v));
-    card.appendChild(seg.node);
-    valueNode.remove();
-    sync = () => seg.sync(host.get(key));
-  } else {
-    const range = makeRange(spec, host.get(key));
-    range.addEventListener('input', () => host.set(key, clampParam(key, Number(range.value))));
-    card.appendChild(range);
-    sync = () => {
-      const v = host.get(key);
-      range.value = String(v);
-      paintRange(range);
-      valueNode.textContent = formatParam(key, v);
-    };
-  }
-
-  card.appendChild(el('p', 'field-hint', spec.hint));
-  return { node: card, sync };
+  return {
+    node: card,
+    sync() {
+      input.sync();
+      if (valueNode) valueNode.textContent = formatParam(key, host.get(key));
+    },
+  };
 }
 
-/**
- * 弹窗行：标签 + 滑块 + 数字输入 + 单项恢复默认。
- * 开关与单选类参数用对应控件替代滑块，但同样带恢复默认按钮。
- */
+/** 弹窗行：标签 + 滑块 + 数字输入 + 单项恢复默认。 */
 export function modalRow(key: ParamKey, host: ControlHost): Control {
   const spec = PARAM_BY_KEY[key];
   const row = el('div', 'mrow');
@@ -127,51 +169,17 @@ export function modalRow(key: ParamKey, host: ControlHost): Control {
   reset.title = `恢复默认值 ${formatParam(key, spec.def)}`;
   reset.addEventListener('click', () => host.set(key, spec.def));
   head.appendChild(reset);
-  row.appendChild(head);
 
+  const input = makeInput(spec, host, { withNumberBox: true });
   const ctl = el('div', 'mrow-ctl');
-  let sync: () => void;
+  ctl.append(...input.nodes);
+  row.append(head, ctl, el('p', 'mrow-hint', spec.hint));
 
-  if (spec.kind === 'toggle') {
-    const sw = makeSwitch(spec, host.get(key), (v) => host.set(key, v));
-    ctl.appendChild(sw.node);
-    sync = () => sw.sync(host.get(key));
-  } else if (spec.kind === 'choice') {
-    const seg = makeSegment(spec, host.get(key), (v) => host.set(key, v));
-    ctl.appendChild(seg.node);
-    sync = () => seg.sync(host.get(key));
-  } else {
-    const range = makeRange(spec, host.get(key));
-    const num = el('input');
-    num.type = 'number';
-    num.min = String(spec.min);
-    num.max = String(spec.max);
-    num.step = String(spec.step);
-    num.value = host.get(key).toFixed(spec.digits);
-    num.setAttribute('aria-label', `${spec.label} 数值输入`);
-
-    range.addEventListener('input', () => host.set(key, clampParam(key, Number(range.value))));
-    // 输入过程中不打断用户，只在提交或失焦时校正到合法值
-    const commit = () => host.set(key, clampParam(key, Number(num.value)));
-    num.addEventListener('change', commit);
-    num.addEventListener('blur', commit);
-    num.addEventListener('keydown', (e) => { if (e.key === 'Enter') commit(); });
-
-    ctl.append(range, num);
-    sync = () => {
-      const v = host.get(key);
-      range.value = String(v);
-      paintRange(range);
-      if (document.activeElement !== num) num.value = v.toFixed(spec.digits);
-    };
-  }
-
-  row.appendChild(ctl);
-  row.appendChild(el('p', 'mrow-hint', spec.hint));
-
-  const syncAll = () => {
-    sync();
-    reset.hidden = host.get(key) === spec.def;
+  return {
+    node: row,
+    sync() {
+      input.sync();
+      reset.hidden = host.get(key) === spec.def;
+    },
   };
-  return { node: row, sync: syncAll };
 }

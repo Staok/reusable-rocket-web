@@ -5,8 +5,10 @@
  * 这比实时逐点追加既便宜又能让人看到"接下来会发生什么"。
  */
 
-import { sampleTrack, trackActiveAt, type MissionSolution } from '../sim/mission';
-import { byId, el } from './format';
+import {
+  primaryTrack, sampleActive, type BodyFrame, type MissionSolution,
+} from '../sim/mission';
+import { byId, el, pressure, speed } from './format';
 
 const SAMPLES = 520;
 
@@ -17,30 +19,29 @@ interface Series {
 
 interface ChartDef {
   title: string;
-  unit: string;
-  pick: (f: ReturnType<typeof sampleTrack>) => number;
+  pick: (f: BodyFrame | null) => number;
   scale: number;
   format: (v: number) => string;
 }
 
 const DEFS: ChartDef[] = [
   {
-    title: '高度', unit: 'km', scale: 1 / 1000,
+    title: '高度', scale: 1 / 1000,
     pick: (f) => (f ? f.alt : NaN),
     format: (v) => `${v.toFixed(1)} km`,
   },
   {
-    title: '速度', unit: 'm/s', scale: 1,
+    title: '速度', scale: 1,
     pick: (f) => (f ? f.speed : NaN),
-    format: (v) => (v >= 1000 ? `${(v / 1000).toFixed(2)} km/s` : `${v.toFixed(0)} m/s`),
+    format: speed,
   },
   {
-    title: '动压 Q', unit: 'kPa', scale: 1 / 1000,
+    title: '动压 Q', scale: 1,
     pick: (f) => (f ? f.q : NaN),
-    format: (v) => `${v.toFixed(1)} kPa`,
+    format: pressure,
   },
   {
-    title: '过载', unit: 'g', scale: 1,
+    title: '过载', scale: 1,
     pick: (f) => (f ? f.accelG : NaN),
     format: (v) => `${v.toFixed(2)} g`,
   },
@@ -52,7 +53,6 @@ const BOOSTER_COLOR = '#ff7a2f';
 export interface ChartPanel {
   load(solution: MissionSolution): void;
   update(t: number): void;
-  toggle(): void;
 }
 
 export function createCharts(): ChartPanel {
@@ -62,44 +62,41 @@ export function createCharts(): ChartPanel {
   const boxes = DEFS.map((def) => {
     const box = el('div', 'chart-box');
     const head = el('h4');
-    head.append(el('span', undefined, `${def.title}`), el('b', undefined, '—'));
+    head.append(el('span', undefined, def.title), el('b', undefined, '—'));
     const canvas = el('canvas');
     box.append(head, canvas);
     root.appendChild(box);
-    return { def, canvas, valueNode: head.lastElementChild as HTMLElement };
+    return {
+      def,
+      canvas,
+      ctx: canvas.getContext('2d'),
+      // 静态曲线画进离屏画布，每帧只需把它贴回来再画一条播放头竖线
+      cache: document.createElement('canvas'),
+      valueNode: head.lastElementChild as HTMLElement,
+    };
   });
+  type Box = (typeof boxes)[number];
 
-  let times: Float32Array = new Float32Array(0);
   let series: Series[][] = [];
   let ranges: Array<[number, number]> = [];
-  let duration = 1;
+  let duration = 0;
 
   toggleBtn.addEventListener('click', () => {
     root.classList.toggle('is-on');
     toggleBtn.classList.toggle('is-on');
-    if (root.classList.contains('is-on')) redrawAll();
+    if (root.classList.contains('is-on')) rebuildCaches();
   });
-
-  /** 主飞行器：分离前看整箭，分离后看上面级。 */
-  const sampleVehicle = (sol: MissionSolution, t: number) =>
-    trackActiveAt(sol.upper, t) ? sampleTrack(sol.upper, t)
-      : trackActiveAt(sol.stack, t) ? sampleTrack(sol.stack, t)
-        : null;
 
   function load(sol: MissionSolution) {
     duration = Math.max(1, sol.duration);
-    times = new Float32Array(SAMPLES);
-    for (let i = 0; i < SAMPLES; i++) times[i] = (i / (SAMPLES - 1)) * duration;
-
-    const boosterAt = (t: number): ReturnType<typeof sampleTrack> =>
-      trackActiveAt(sol.booster, t) ? sampleTrack(sol.booster, t) : null;
 
     series = DEFS.map((def) => {
       const vehicle = new Float32Array(SAMPLES);
       const booster = new Float32Array(SAMPLES);
       for (let i = 0; i < SAMPLES; i++) {
-        vehicle[i] = def.pick(sampleVehicle(sol, times[i])) * def.scale;
-        booster[i] = def.pick(boosterAt(times[i])) * def.scale;
+        const t = (i / (SAMPLES - 1)) * duration;
+        vehicle[i] = def.pick(sampleActive(primaryTrack(sol, t), t)) * def.scale;
+        booster[i] = def.pick(sampleActive(sol.booster, t)) * def.scale;
       }
       return [
         { values: vehicle, color: VEHICLE_COLOR },
@@ -115,32 +112,28 @@ export function createCharts(): ChartPanel {
       return [0, max > 0 ? max * 1.12 : 1];
     });
 
-    redrawAll();
+    rebuildCaches();
   }
 
-  function redrawAll() {
-    if (!root.classList.contains('is-on') || times.length === 0) return;
-    boxes.forEach((box, i) => drawChart(box.canvas, series[i], ranges[i]));
-  }
-
-  function drawChart(canvas: HTMLCanvasElement, group: Series[], range: [number, number]) {
+  /** 画一次静态内容（网格 + 曲线）到离屏画布。 */
+  function buildCache(box: Box, group: Series[], range: [number, number]) {
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const w = canvas.clientWidth || 300;
-    const h = canvas.clientHeight || 76;
+    const w = box.canvas.clientWidth || 300;
+    const h = box.canvas.clientHeight || 76;
     const pw = Math.round(w * dpr);
     const ph = Math.round(h * dpr);
-    // 只在尺寸真的变了时才改 width/height —— 赋值会重建整个后备缓冲，
-    // 每帧四张图都重建足以吃掉一帧的预算。
-    if (canvas.width !== pw || canvas.height !== ph) {
-      canvas.width = pw;
-      canvas.height = ph;
+    // 赋值 width/height 会重建后备缓冲，只在尺寸真的变了时才做
+    for (const c of [box.canvas, box.cache]) {
+      if (c.width !== pw || c.height !== ph) {
+        c.width = pw;
+        c.height = ph;
+      }
     }
-    const ctx = canvas.getContext('2d');
+    const ctx = box.cache.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    // 网格
     ctx.strokeStyle = 'rgba(255,255,255,0.07)';
     ctx.lineWidth = 1;
     for (let i = 1; i < 3; i++) {
@@ -171,39 +164,48 @@ export function createCharts(): ChartPanel {
     }
   }
 
+  function rebuildCaches() {
+    if (!root.classList.contains('is-on') || duration === 0) return;
+    boxes.forEach((box, i) => buildCache(box, series[i], ranges[i]));
+  }
+
   function update(t: number) {
-    if (times.length === 0) return;
+    if (duration === 0) return;
     const frac = Math.max(0, Math.min(1, t / duration));
     const idx = Math.round(frac * (SAMPLES - 1));
 
-    boxes.forEach((box, i) => {
+    for (let i = 0; i < boxes.length; i++) {
+      const box = boxes[i];
       const vehicle = series[i][0].values[idx];
       const booster = series[i][1].values[idx];
       const shown = Number.isFinite(vehicle) ? vehicle : booster;
       box.valueNode.textContent = Number.isFinite(shown) ? box.def.format(shown) : '—';
-    });
+    }
 
     if (!root.classList.contains('is-on')) return;
-    boxes.forEach((box, i) => {
-      drawChart(box.canvas, series[i], ranges[i]);
-      const ctx = box.canvas.getContext('2d');
-      if (!ctx) return;
+    for (const box of boxes) {
+      const ctx = box.ctx;
+      if (!ctx) continue;
       const w = box.canvas.clientWidth || 300;
       const h = box.canvas.clientHeight || 76;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, box.canvas.width, box.canvas.height);
+      ctx.drawImage(box.cache, 0, 0);
+      const dpr = box.canvas.width / Math.max(1, w);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.strokeStyle = 'rgba(255,255,255,0.55)';
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(frac * w, 0);
       ctx.lineTo(frac * w, h);
       ctx.stroke();
-    });
+    }
   }
 
-  window.addEventListener('resize', redrawAll);
+  window.addEventListener('resize', rebuildCaches);
 
   return {
     load,
     update,
-    toggle() { toggleBtn.click(); },
   };
 }

@@ -7,7 +7,7 @@
 
 import { MU_EARTH, density, dragCoefficientFactor, machNumber } from './constants';
 import { altitudeOf, carriedVelocity } from './geo';
-import { add, lincomb, norm, scale, sub, type Vec3 } from './vec3';
+import { add, lincomb, norm, sub, type Vec3 } from './vec3';
 import { exhaustVelocity, ispAt, thrustAt, type Stage } from './vehicle';
 
 /**
@@ -81,11 +81,6 @@ export function dynamicPressure(pos: Vec3, vel: Vec3, omega: number): number {
   return 0.5 * density(altitudeOf(pos)) * speed * speed;
 }
 
-/** 当前可用推力 [N]（未乘油门）。 */
-export function availableThrust(f: BodyForces, alt: number): number {
-  return f.stage ? thrustAt(f.stage, alt, f.landingEngines) : 0;
-}
-
 interface Deriv {
   dPos: Vec3;
   dVel: Vec3;
@@ -98,7 +93,7 @@ function derivative(s: BodyState, f: BodyForces, c: Control): Deriv {
   let dMass = 0;
 
   if (f.stage && c.throttle > 0 && s.propellant > 0 && s.mass > 0) {
-    const thrust = availableThrust(f, alt) * c.throttle;
+    const thrust = thrustAt(f.stage, alt, f.landingEngines) * c.throttle;
     acc = lincomb(acc, 1, c.dir, thrust / s.mass);
     dMass = -thrust / exhaustVelocity(ispAt(f.stage, alt));
   }
@@ -152,7 +147,8 @@ export function throttleForBurn(
 ): number {
   if (!f.stage || requested <= 0 || s.propellant <= 0) return 0;
   const alt = altitudeOf(s.pos);
-  const mdot = (availableThrust(f, alt) * requested) / exhaustVelocity(ispAt(f.stage, alt));
+  const mdot = (thrustAt(f.stage, alt, f.landingEngines) * requested)
+    / exhaustVelocity(ispAt(f.stage, alt));
   if (mdot <= 0) return 0;
   const needed = mdot * dt;
   return needed <= s.propellant ? requested : (requested * s.propellant) / needed;
@@ -163,11 +159,3 @@ export function clampThrottle(stage: Stage, cmd: number): number {
   if (cmd <= stage.throttleMin * 0.5) return 0;
   return Math.max(stage.throttleMin, Math.min(1, cmd));
 }
-
-/** 便捷构造：给定位置与速度的无动力体。 */
-export const inertBody = (pos: Vec3, vel: Vec3, mass: number): BodyState => ({
-  pos: scale(pos, 1),
-  vel: scale(vel, 1),
-  mass,
-  propellant: 0,
-});

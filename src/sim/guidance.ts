@@ -18,14 +18,36 @@
  */
 
 import { altitudeOf, carriedVelocity, enuFrame, orbitElements } from './geo';
-import { density } from './constants';
+import { G0, density } from './constants';
 import {
-  clampThrottle, gravityAccel, RETRO_DRAG_CD, type BodyState, type Control,
+  airRelativeVelocity, clampThrottle, gravityAccel, RETRO_DRAG_CD,
+  type BodyState, type Control,
 } from './dynamics';
 import {
   clampTilt, dot, lincomb, norm, normalize, rejectFrom, scale, sub, type Vec3,
 } from './vec3';
 import { thrustAt, type GuidanceConfig, type Stage } from './vehicle';
+
+/** 低于这个速度就没有可靠的航向可言，退回正东 [m/s] */
+const MIN_HEADING_SPEED = 50;
+
+// ── 公用几何 ───────────────────────────────────────────────────────────────
+
+/**
+ * 单位水平顺行方向：当前航向在当地水平面上的投影，速度过小则退回正东。
+ *
+ * 上升转弯、二级俯仰、圆化点火、离轨制动、反推返场全都以它为基准
+ * （后两者取其反向），因此集中在一处定义，避免五份各自带着魔法阈值的副本。
+ */
+export function downrangeDirection(pos: Vec3, vel: Vec3, minSpeed = 1): Vec3 {
+  const { east, up } = enuFrame(pos);
+  const horiz = rejectFrom(vel, up);
+  return norm(horiz) > minSpeed ? normalize(horiz) : east;
+}
+
+/** 单位水平逆行方向 —— 离轨制动与反推返场共用。 */
+export const retrogradeHorizontal = (pos: Vec3, vel: Vec3): Vec3 =>
+  scale(downrangeDirection(pos, vel), -1);
 
 // ── 上升段 ─────────────────────────────────────────────────────────────────
 
@@ -37,14 +59,13 @@ import { thrustAt, type GuidanceConfig, type Stage } from './vehicle';
  * 指数小于 1 表示"先快后慢"地压低弹道 —— 早期多换水平速度以削减重力损失。
  */
 export function ascentDirection(pos: Vec3, vel: Vec3, g: GuidanceConfig): Vec3 {
-  const { east, up } = enuFrame(pos);
+  const { up } = enuFrame(pos);
   const alt = altitudeOf(pos);
 
   if (alt < g.verticalRiseAlt) return up;
 
   // 已经有可观水平速度时沿当前航向继续转弯，保证轨道面自洽；起步阶段用正东。
-  const horizVel = rejectFrom(vel, up);
-  const downrange = norm(horizVel) > 50 ? normalize(horizVel) : east;
+  const downrange = downrangeDirection(pos, vel, MIN_HEADING_SPEED);
 
   const start = Math.max(g.turnStartAlt, g.verticalRiseAlt);
   const span = Math.max(1, g.turnEndAlt - start);
@@ -80,9 +101,8 @@ const ATMOSPHERE_GUARD_ALT = 100_000;
  * 速度冲到 9.4 km/s 却仍不在任何闭合轨道上。
  */
 export function stage2AscentDirection(pos: Vec3, vel: Vec3, g: GuidanceConfig): Vec3 {
-  const { east, up } = enuFrame(pos);
-  const horizVel = rejectFrom(vel, up);
-  const downrange = norm(horizVel) > 50 ? normalize(horizVel) : east;
+  const { up } = enuFrame(pos);
+  const downrange = downrangeDirection(pos, vel, MIN_HEADING_SPEED);
 
   const apo = orbitElements(pos, vel).apoapsisAlt;
   const apoError = Math.max(0, Math.min(1, (g.targetOrbitAlt - apo) / g.targetOrbitAlt));
@@ -99,21 +119,13 @@ export function stage2AscentDirection(pos: Vec3, vel: Vec3, g: GuidanceConfig): 
 }
 
 /** 圆化点火方向：纯水平顺行 —— 在远地点抬高近地点的最优方向。 */
-export function circularizeDirection(pos: Vec3, vel: Vec3): Vec3 {
-  const { up, east } = enuFrame(pos);
-  const horiz = rejectFrom(vel, up);
-  return norm(horiz) > 1 ? normalize(horiz) : east;
-}
-
-/** 离轨点火方向：纯水平逆行，把近地点压到大气层内。 */
-export const deorbitDirection = (pos: Vec3, vel: Vec3): Vec3 =>
-  scale(circularizeDirection(pos, vel), -1);
+export const circularizeDirection = downrangeDirection;
 
 // ── 回收段 ─────────────────────────────────────────────────────────────────
 
-/** 相对大气/着陆场的逆行方向 —— 再入与反推段箭体尾部朝前。 */
+/** 相对大气的逆行方向 —— 再入段箭体尾部朝前。 */
 export function retrogradeDirection(pos: Vec3, vel: Vec3, omega: number): Vec3 {
-  const rel = omega === 0 ? vel : sub(vel, carriedVelocity(pos, omega));
+  const rel = airRelativeVelocity(pos, vel, omega);
   const n = norm(rel);
   return n > 1e-6 ? scale(rel, -1 / n) : enuFrame(pos).up;
 }
@@ -130,7 +142,7 @@ const VERTICAL_GAIN = 1.2;
  * 制动段的标称油门。速度剖面按 BRAKING_THROTTLE × 最大推力规划，
  * 于是跟踪剖面时油门就稳定在这个值，留下约 10% 余量给横向修正与扰动。
  */
-const BRAKING_THROTTLE = 0.9;
+export const BRAKING_THROTTLE = 0.9;
 /** 低于这个高度，垂直下降率要为横向修正让路 [m] */
 const LATERAL_PRIORITY_ALT = 4000;
 /** 为对准着陆场最多愿意"多花"的时间 [s] */
@@ -140,43 +152,6 @@ const TERMINAL_REF_ALT = 1500;
 /** 点火高度相对理论最小值的安全裕度 */
 const IGNITION_MARGIN = 1.7;
 
-export interface LandingTelemetry {
-  /** 相对着陆场中心的水平偏差 [m] */
-  lateralError: number;
-  /** 相对着陆场的下降率 [m/s]，负为下降 */
-  verticalSpeed: number;
-  /** 相对着陆场的水平速度 [m/s] */
-  lateralSpeed: number;
-  /** 当前推力可提供的最大加速度 [m/s²] */
-  maxAccel: number;
-}
-
-/** 着陆段几何解算：把状态投影到着陆场的局部 ENU 系。 */
-export function landingTelemetry(
-  body: BodyState,
-  padPos: Vec3,
-  stage: Stage,
-  omega: number,
-): LandingTelemetry {
-  const { up } = enuFrame(body.pos);
-  const rel = sub(body.pos, padPos);
-  const relVel = sub(body.vel, carriedVelocity(padPos, omega));
-  return {
-    lateralError: norm(rejectFrom(rel, up)),
-    verticalSpeed: dot(relVel, up),
-    lateralSpeed: norm(rejectFrom(relVel, up)),
-    maxAccel: body.mass > 0 ? thrustAt(stage, altitudeOf(body.pos), true) / body.mass : 0,
-  };
-}
-
-/**
- * 着陆制导（悬停杀速）。
- *
- * 垂直通道用能量法给出允许的下降速度剖面 v(h) = −√(2·a_net·h) − v_flare：
- * 落得比剖面快就点火，比剖面慢就关机 —— 点火时机由剖面自动决定，无需另设"着陆点火高度"。
- * 横向通道是临界阻尼 PD，时间常数随剩余时间缩放。
- * 最后把合成推力矢量的倾角钳制在 maxLandingTilt 内，保证垂直减速权限永远优先。
- */
 /**
  * 横向制导模式。
  *  · full     —— 完整 ZEM/ZEV，位置与速度都收敛到着陆场
@@ -185,13 +160,34 @@ export function landingTelemetry(
  */
 export type LateralMode = 'full' | 'velocity';
 
+/**
+ * 尾部朝前自由下降时的终端速度 [m/s]：重力与阻力平衡处的速度。
+ * 着陆点火要减掉的就是它 —— 发射前预检与实际制导都以此为准，两处才不会各说各话。
+ */
+export const terminalDescentSpeed = (mass: number, stage: Stage, gLocal = G0): number =>
+  Math.sqrt((2 * mass * gLocal) / (density(TERMINAL_REF_ALT) * RETRO_DRAG_CD * stage.dragArea));
+
+/** 从终端速度刹停所需的落差 [m]：高于它点火没有意义，气动减速是免费的。 */
+export function aeroBrakingCeiling(mass: number, gLocal: number, aNet: number, stage: Stage) {
+  const v = terminalDescentSpeed(mass, stage, gLocal);
+  return ((v * v) / (2 * aNet)) * IGNITION_MARGIN + FLARE_ALT;
+}
+
+/**
+ * 着陆制导（悬停杀速）。
+ *
+ * 垂直通道用能量法给出允许的下降速度剖面，落得比剖面快就点火、比剖面慢就关机 ——
+ * 点火时机由剖面自动决定，无需另设"着陆点火高度"。
+ * 横向通道是零脱靶量制导。最后把合成推力矢量的倾角钳制在 maxLandingTilt 内，
+ * 保证垂直减速权限永远优先。
+ */
 export function landingControl(
   body: BodyState,
   padPos: Vec3,
   stage: Stage,
   g: GuidanceConfig,
   omega: number,
-  mode: LateralMode = 'full',
+  mode: LateralMode,
 ): Control {
   const { up } = enuFrame(body.pos);
   const alt = altitudeOf(body.pos);
@@ -215,11 +211,9 @@ export function landingControl(
   // 但箭体尾部朝前、栅格舵展开，穿过稠密大气后必然收敛到终端速度（两百多 m/s），
   // 这段减速是免费的。只有当高度逼近"从终端速度刹停所需的距离"时点火才有意义 ——
   // 这正是真实一级在五公里上下才点着陆发动机的原因。
-  const terminalSpeed = Math.sqrt(
-    (2 * body.mass * gLocal) / (density(TERMINAL_REF_ALT) * RETRO_DRAG_CD * stage.dragArea),
-  );
-  const ignitionCeiling = ((terminalSpeed * terminalSpeed) / (2 * aNet)) * IGNITION_MARGIN + FLARE_ALT;
-  if (alt > ignitionCeiling) return { throttle: 0, dir: up };
+  if (alt > aeroBrakingCeiling(body.mass, gLocal, aNet, stage)) {
+    return { throttle: 0, dir: up };
+  }
 
   const hEff = Math.max(0, alt - FLARE_ALT);
   const braking = hEff > 0;
@@ -269,6 +263,19 @@ export function landingControl(
 }
 
 /**
+ * 再入减速点火的高度窗口 [m]。
+ * 由制导层拥有：相位机据此进入/退出再入段，油门函数据此判断是否点火，
+ * 两处读同一个来源，就不会出现"相位跑起来了但发动机永远不点火"的错位。
+ */
+export const REENTRY_WINDOW = { top: 70_000, bottom: 40_000 } as const;
+
+/** 再入减速的触发与收手速度 [m/s] */
+const REENTRY_TRIGGER_SPEED = 1900;
+const REENTRY_RELEASE_SPEED = 1250;
+/** 再入点火的油门上限 —— 留一档余量给姿态控制 */
+const REENTRY_MAX_THROTTLE = 0.9;
+
+/**
  * 再入减速点火的油门。
  *
  * 高速穿越稠密大气会烧毁箭体，也会让后续着陆点火来不及减速。
@@ -279,10 +286,9 @@ export function reentryBurnThrottle(
   altitude: number,
   stage: Stage,
 ): number {
-  const TRIGGER_SPEED = 1900;
-  const RELEASE_SPEED = 1250;
-  if (altitude > 70_000 || altitude < 40_000) return 0;
-  if (speedRel < RELEASE_SPEED) return 0;
-  const excess = (speedRel - RELEASE_SPEED) / (TRIGGER_SPEED - RELEASE_SPEED);
-  return clampThrottle(stage, Math.min(0.9, Math.max(0, excess) * 0.9));
+  if (altitude > REENTRY_WINDOW.top || altitude < REENTRY_WINDOW.bottom) return 0;
+  if (speedRel < REENTRY_RELEASE_SPEED) return 0;
+  const excess = (speedRel - REENTRY_RELEASE_SPEED)
+    / (REENTRY_TRIGGER_SPEED - REENTRY_RELEASE_SPEED);
+  return clampThrottle(stage, Math.min(1, excess) * REENTRY_MAX_THROTTLE);
 }

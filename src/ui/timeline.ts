@@ -5,7 +5,7 @@
  * 拖到任意时刻都是 O(log n) 的二分查找，倒带和快进一样便宜。
  */
 
-import type { MissionEvent, MissionSolution } from '../sim/mission';
+import { currentEvent, type MissionEvent, type MissionSolution } from '../sim/mission';
 import { byId, el, missionTime } from './format';
 
 /** 0 表示「自动」：按距下一个事件的远近动态变速。 */
@@ -19,7 +19,6 @@ export interface Timeline {
   load(sol: MissionSolution): void;
   /** 每帧推进；返回当前任务时刻 [s] */
   tick(realDeltaSeconds: number): number;
-  time(): number;
   seek(t: number): void;
   setPlaying(on: boolean): void;
   onSeek(cb: (t: number) => void): void;
@@ -97,12 +96,7 @@ export function createTimeline(): Timeline {
       el('span', undefined, ` / ${missionTime(duration)}`),
     );
 
-    // 当前阶段 = 最近一个已发生的事件
-    let current: MissionEvent | null = null;
-    for (const ev of events) {
-      if (ev.t <= time + 1e-6) current = ev;
-      else break;
-    }
+    const current = currentEvent(events, time);
     const rate = effectiveSpeed();
     phaseLabel.textContent = current
       ? `${current.label}${speed === 0 && rate > 2 ? `　·　${rate.toFixed(0)}× 快进中` : ''}`
@@ -180,7 +174,6 @@ export function createTimeline(): Timeline {
       return time;
     },
 
-    time: () => time,
     seek,
     setPlaying,
     onSeek(cb) { seekCb = cb; },

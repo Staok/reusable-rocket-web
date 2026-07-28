@@ -14,8 +14,8 @@ import { createPrepView } from './ui/prep';
 import { createModal } from './ui/modal';
 import { createCharts } from './ui/charts';
 import { createTimeline } from './ui/timeline';
-import { createHud, renderReport } from './ui/hud';
-import { createScene, type CameraTarget } from './render/scene';
+import { createHud, report } from './ui/hud';
+import type { CameraTarget, SceneView } from './render/scene';
 import { copyText, decodeParams, shareUrl, syncHash } from './ui/share';
 import { byId, el } from './ui/format';
 
@@ -23,6 +23,7 @@ import { byId, el } from './ui/format';
 
 let params: Params = decodeParams(location.hash) ?? defaultParams();
 let solution: MissionSolution | null = null;
+let scene: SceneView | null = null;
 let dirty = true;   // 参数已改，需要重新解算
 
 const host = {
@@ -48,11 +49,10 @@ const modal = createModal(host, applyAll);
 const charts = createCharts();
 const timeline = createTimeline();
 const hud = createHud();
-const scene = createScene(byId<HTMLCanvasElement>('scene'));
 
 function refreshAll() {
   prep.refresh(params);
-  modal.refresh(params);
+  modal.refresh();
   syncHash(params);
 }
 
@@ -66,7 +66,7 @@ function showView(name: 'prep' | 'launch') {
     tab.classList.toggle('is-active', tab.dataset.view === name);
   }
   if (name === 'launch') {
-    scene.resize();
+    scene?.resize();
     timeline.setPlaying(true);
   }
   window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
@@ -74,55 +74,55 @@ function showView(name: 'prep' | 'launch') {
 
 for (const tab of Array.from(document.querySelectorAll<HTMLButtonElement>('.tab'))) {
   tab.addEventListener('click', () => {
-    if (tab.dataset.view === 'launch') launch();
+    if (tab.dataset.view === 'launch') void launch();
     else showView('prep');
   });
 }
 
 // ── 解算并进入回放 ──────────────────────────────────────────────────────
 
-function showSolving(): HTMLElement {
-  const overlay = el('div', 'solving', '正在解算整条弹道…');
-  document.body.appendChild(overlay);
-  return overlay;
-}
+/** 让浏览器有机会把遮罩画出来。用定时器而非 rAF：页面不可见时 rAF 不触发。 */
+const yieldToPaint = () => new Promise<void>((r) => window.setTimeout(r, 30));
 
-function launch() {
+async function launch() {
   if (!dirty && solution) {
     showView('launch');
     timeline.seek(0);
     timeline.setPlaying(true);
-    byId('report').hidden = true;
     return;
   }
 
-  const overlay = showSolving();
-  // 先让浏览器把遮罩画出来，再进入这段同步计算。
-  // 用定时器而不是 requestAnimationFrame：后者在页面不可见时不触发，
-  // 会让遮罩永远停在屏幕上。
-  window.setTimeout(() => {
-    try {
-      solution = solveMission(buildVehicle(params));
-      dirty = false;
-      scene.load(solution);
-      timeline.load(solution);
-      hud.load(solution);
-      charts.load(solution);
-      byId('report').hidden = true;
-      reportShown = false;
-      showView('launch');
-      toast(`解算完成，用时 ${solution.report.solveMs.toFixed(0)} ms`);
-    } catch (err) {
-      console.error(err);
-      toast('解算失败，请检查参数');
-    } finally {
-      overlay.remove();
+  const overlay = el('div', 'solving', '正在解算整条弹道…');
+  document.body.appendChild(overlay);
+  try {
+    // three.js 是最大的一块依赖，只在真的要看 3D 时才下载与初始化 ——
+    // 只翻准备页的访客不必为它付首屏代价
+    if (!scene) {
+      const { createScene } = await import('./render/scene');
+      scene = createScene(byId<HTMLCanvasElement>('scene'));
     }
-  }, 30);
+    await yieldToPaint();
+
+    solution = solveMission(buildVehicle(params));
+    dirty = false;
+    scene.load(solution);
+    timeline.load(solution);
+    hud.load(solution);
+    charts.load(solution);
+    report.hide();
+    lastApplied = NaN;
+    showView('launch');
+    toast(`解算完成，用时 ${solution.report.solveMs.toFixed(0)} ms`);
+  } catch (err) {
+    console.error(err);
+    toast('解算失败，请检查参数');
+  } finally {
+    overlay.remove();
+  }
 }
 
-byId('launch-btn').addEventListener('click', launch);
-byId('hero-launch').addEventListener('click', launch);
+byId('launch-btn').addEventListener('click', () => void launch());
+byId('hero-launch').addEventListener('click', () => void launch());
 byId('hero-configure').addEventListener('click', () => {
   document.querySelector('.block')?.scrollIntoView({ behavior: 'smooth' });
 });
@@ -148,7 +148,7 @@ const camButtons = CAMERAS.map(([key, label]) => {
   const b = el('button', key === 'auto' ? 'is-on' : '', label);
   b.type = 'button';
   b.addEventListener('click', () => {
-    scene.setTarget(key);
+    scene?.setTarget(key);
     camButtons.forEach((other) => other.classList.toggle('is-on', other === b));
   });
   camBar.appendChild(b);
@@ -157,27 +157,36 @@ const camButtons = CAMERAS.map(([key, label]) => {
 
 // ── 播放循环 ────────────────────────────────────────────────────────────
 
-let reportShown = false;
 let last = performance.now();
+/** 上一次真正投影过的任务时刻；用于跳过"时间没变"的帧 */
+let lastApplied = NaN;
 
 /** 把某个任务时刻投影到所有视图；播放推进与手动拖动都走这里。 */
 function applyTime(t: number) {
   if (!solution) return;
-  scene.update(t);
+  const unchanged = t === lastApplied;
+  lastApplied = t;
+
+  // 暂停或播放结束后时间不再变化。此时相机仍需响应用户拖动，
+  // 但 HUD、曲线、飞行体位姿都不必重算 —— 否则会白烧一整帧的 CPU 与一次 WebGL 绘制。
+  if (unchanged) {
+    scene?.redraw();
+    return;
+  }
+
+  scene?.update(t);
   hud.update(t);
   charts.update(t);
 
   const atEnd = t >= solution.duration - 1e-3;
-  if (atEnd && !reportShown) {
-    reportShown = true;
-    renderReport(
+  if (atEnd && !report.visible()) {
+    report.show(
       solution.report,
       () => { timeline.seek(0); timeline.setPlaying(true); },
-      () => { showView('prep'); },
+      () => showView('prep'),
     );
-  } else if (!atEnd && reportShown) {
-    reportShown = false;
-    byId('report').hidden = true;
+  } else if (!atEnd && report.visible()) {
+    report.hide();
   }
 }
 
@@ -191,8 +200,7 @@ function frame(now: number) {
 }
 
 timeline.onSeek(applyTime);
-
-window.addEventListener('resize', () => scene.resize());
+window.addEventListener('resize', () => scene?.resize());
 
 // ── 提示条 ──────────────────────────────────────────────────────────────
 

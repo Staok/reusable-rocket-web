@@ -40,8 +40,15 @@ describe('发射前预检', () => {
   });
 
   it('回收预留过少时回收余量为负', () => {
-    const { budget, report } = compare('预留 4%', { s1RecoveryPropellant: 4 });
+    const { budget, report } = compare('预留 3%', { s1RecoveryPropellant: 3 });
     expect(budget.recoveryMargin).toBeLessThan(0);
+    expect(report.stage1.success).toBe(false);
+  });
+
+  it('回收预留处在边界时至少给出警告', () => {
+    // 预检是解析估算，临界附近不保证与数值解算同号，但绝不该判成"充足"
+    const { budget, report } = compare('预留 5%', { s1RecoveryPropellant: 5 });
+    expect(budget.checks.find((c) => c.label === '回收 Δv 余量')?.level).not.toBe('ok');
     expect(report.stage1.success).toBe(false);
   });
 

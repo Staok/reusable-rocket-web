@@ -11,11 +11,23 @@
 
 import { EARTH_ANGULAR_VELOCITY, EARTH_RADIUS, G0 } from './constants';
 import { circularVelocity } from './geo';
+import { BRAKING_THROTTLE, terminalDescentSpeed } from './guidance';
 import { isRTLS, type Vehicle } from './vehicle';
+
+/** 着陆点火时刻箭体仍带着多少比例的回收推进剂 —— 用于估算那一刻的质量。 */
+const LANDING_MASS_FRACTION = 0.35;
+/** 回收余量低于这个值就算"很薄"[m/s] */
+const THIN_RECOVERY_MARGIN = 1200;
+/** 入轨余量低于这个值就算"很薄"[m/s] */
+const THIN_ORBIT_MARGIN = 400;
+
+/** Δv 瀑布图各项的固定顺序 —— UI 据此预建行，避免每次刷新重建 DOM。 */
+export const BUDGET_ITEM_KEYS = ['orbit', 'gravity', 'drag', 'spin'] as const;
+export type BudgetItemKey = (typeof BUDGET_ITEM_KEYS)[number];
 
 /** Δv 瀑布图的一项。need 为消耗，gain 为赠送。 */
 export interface BudgetItem {
-  key: string;
+  key: BudgetItemKey;
   label: string;
   /** m/s，恒为正数；kind 决定它是加还是减 */
   value: number;
@@ -119,12 +131,13 @@ export function computeBudget(v: Vehicle): Budget {
 
   // 着陆点火的 Δv 里，很大一部分不是用来减速的，而是纯粹在抵消重力：
   // 减速度越小燃烧越久，重力损失越大 —— 这就是为什么箭体太重时怎么烧都停不住。
-  const landingMass = s1.dryMass + s1.propellantRecovery * 0.35;
+  // 终端速度与制动油门都直接取制导层的定义，预检才会跟着直径、阻力系数一起变；
+  // 若在这里另写一份常量，用户拖动 s1Diameter 会改变实际着陆却不改变预检结论。
+  const landingMass = s1.dryMass + s1.propellantRecovery * LANDING_MASS_FRACTION;
   const landingNetAccel = Math.max(
-    0.5, (0.9 * s1.landingThrustSL) / landingMass - G0,
+    0.5, (BRAKING_THROTTLE * s1.landingThrustSL) / landingMass - G0,
   );
-  const terminalSpeed = 260;
-  const landing = terminalSpeed * (1 + G0 / landingNetAccel);
+  const landing = terminalDescentSpeed(landingMass, s1) * (1 + G0 / landingNetAccel);
 
   const recoveryRequired = boostback + reentry + landing;
   const sepMass = s1.dryMass + s1.propellantRecovery;
@@ -132,75 +145,64 @@ export function computeBudget(v: Vehicle): Budget {
   const recoveryMargin = recoveryAvailable - recoveryRequired;
 
   // ── 逐项检查 ────────────────────────────────────────────────────────────
-  const checks: Check[] = [];
+  // 每一项写成"命中即取"的分级表：判定与说明只写一次条件，
+  // 不会出现同一条检查的等级用一个阈值、文案却用另一个阈值的情形。
+  const tiered = (label: string, value: string, tiers: Array<[boolean, CheckLevel, string]>): Check => {
+    const hit = tiers.find(([when]) => when);
+    return { label, value, level: hit?.[1] ?? 'ok', message: hit?.[2] ?? '' };
+  };
 
-  checks.push({
-    label: '起飞推重比',
-    value: v.liftoffTWR.toFixed(2),
-    level: v.liftoffTWR < 1.02 ? 'fail' : v.liftoffTWR < 1.2 ? 'warn' : 'ok',
-    message: v.liftoffTWR < 1.02
-      ? '推力小于重量，火箭会被工位托在原地烧燃料，直到烧轻了才能离地。加发动机或减推进剂。'
-      : v.liftoffTWR < 1.2
-        ? '离地太慢，重力损失会显著吃掉运力。'
-        : v.liftoffTWR > 2.0
-          ? '起飞很猛，会较早撞上最大动压，注意箭体结构。'
-          : '离地加速度合适。',
-  });
-
-  checks.push({
-    label: '入轨 Δv 余量',
-    value: `${margin >= 0 ? '+' : ''}${(margin / 1000).toFixed(2)} km/s`,
-    level: margin < 0 ? 'fail' : margin < 400 ? 'warn' : 'ok',
-    message: margin < 0
-      ? `还差 ${Math.abs(margin).toFixed(0)} m/s 才能入轨。减荷载、降轨道高度，或增加二级推进剂。`
-      : margin < 400
-        ? '余量很薄，参数稍有不利就会入不了轨。'
-        : '速度预算充裕。',
-  });
-
-  // 着陆点火时的推重比：此刻箭体已接近空重
+  const kms = (x: number) => `${x >= 0 ? '+' : ''}${(x / 1000).toFixed(2)} km/s`;
+  const twr = v.liftoffTWR;
   const landingTWR = s1.landingThrustSL / (landingMass * G0);
   const minTWR = landingTWR * s1.throttleMin;
-  checks.push({
-    label: '着陆推重比',
-    value: `${landingTWR.toFixed(2)} ~ ${minTWR.toFixed(2)}`,
-    level: landingTWR < 1.25 ? 'fail' : minTWR > 1.0 ? 'fail' : landingTWR < 1.8 ? 'warn' : 'ok',
-    message: landingTWR < 1.25
-      ? '着陆推力不足以让箭体减速，会直接砸下去。减少回收推进剂预留，或增加着陆点火台数。'
-      : minTWR > 1.0
-        ? '即使节流到底，推力仍大于重量 —— 箭体无法悬停，只会被推着往上飞。减少着陆点火台数或降低节流下限。'
-        : landingTWR < 1.8
-          ? '减速余量偏小，着陆窗口会很紧。'
-          : '推力区间合适，可以悬停杀速。',
-  });
 
-  checks.push({
-    label: '回收 Δv 余量',
-    value: `${recoveryMargin >= 0 ? '+' : ''}${(recoveryMargin / 1000).toFixed(2)} km/s`,
-    level: recoveryMargin < 0 ? 'fail' : recoveryMargin < 1200 ? 'warn' : 'ok',
-    message: recoveryMargin < 0
-      ? isRTLS(g)
+  const checks: Check[] = [
+    tiered('起飞推重比', twr.toFixed(2), [
+      [twr < 1.02, 'fail', '推力小于重量，火箭会被工位托在原地烧燃料，直到烧轻了才能离地。加发动机或减推进剂。'],
+      [twr < 1.2, 'warn', '离地太慢，重力损失会显著吃掉运力。'],
+      [twr > 2.0, 'ok', '起飞很猛，会较早撞上最大动压，注意箭体结构。'],
+      [true, 'ok', '离地加速度合适。'],
+    ]),
+
+    tiered('入轨 Δv 余量', kms(margin), [
+      [margin < 0, 'fail',
+        `还差 ${Math.abs(margin).toFixed(0)} m/s 才能入轨。减荷载、降轨道高度，或增加二级推进剂。`],
+      [margin < THIN_ORBIT_MARGIN, 'warn', '余量很薄，参数稍有不利就会入不了轨。'],
+      [true, 'ok', '速度预算充裕。'],
+    ]),
+
+    // 着陆点火时的推重比：此刻箭体已接近空重
+    tiered('着陆推重比', `${landingTWR.toFixed(2)} ~ ${minTWR.toFixed(2)}`, [
+      [landingTWR < 1.25, 'fail',
+        '着陆推力不足以让箭体减速，会直接砸下去。减少回收推进剂预留，或增加着陆点火台数。'],
+      [minTWR > 1.0, 'fail',
+        '即使节流到底，推力仍大于重量 —— 箭体无法悬停，只会被推着往上飞。减少着陆点火台数或降低节流下限。'],
+      [landingTWR < 1.8, 'warn', '减速余量偏小，着陆窗口会很紧。'],
+      [true, 'ok', '推力区间合适，可以悬停杀速。'],
+    ]),
+
+    tiered('回收 Δv 余量', kms(recoveryMargin), [
+      [recoveryMargin < 0, 'fail', isRTLS(g)
         ? `返回发射场需要掉头反推，还差 ${Math.abs(recoveryMargin).toFixed(0)} m/s。提高回收推进剂预留，或改用海上平台回收。`
-        : `回收推进剂不足 ${Math.abs(recoveryMargin).toFixed(0)} m/s，一级回不来。`
-      : recoveryMargin < 250
-        ? '回收余量很薄，着陆时几乎会把推进剂用尽。'
-        : '返场推进剂充足。',
-  });
+        : `回收推进剂不足 ${Math.abs(recoveryMargin).toFixed(0)} m/s，一级回不来。`],
+      [recoveryMargin < THIN_RECOVERY_MARGIN, 'warn', '回收余量很薄，着陆时可能把推进剂用尽。'],
+      [true, 'ok', '返场推进剂充足。'],
+    ]),
+  ];
 
   if (g.stage2Recovery) {
     const s2SepMass = s2.dryMass + s2.propellantRecovery;
-    const s2RecoveryAvail = tsiolkovsky(s2.ispVac, s2SepMass, s2.dryMass);
+    const s2Available = tsiolkovsky(s2.ispVac, s2SepMass, s2.dryMass);
     // 从轨道返回：离轨 + 再入减速 + 着陆
-    const s2RecoveryNeed = 200 + 1500 + 600;
-    checks.push({
-      label: '二级回收 Δv',
-      value: `${((s2RecoveryAvail - s2RecoveryNeed) / 1000).toFixed(2)} km/s`,
-      level: s2RecoveryAvail < s2RecoveryNeed ? 'fail'
-        : s2RecoveryAvail < s2RecoveryNeed * 1.15 ? 'warn' : 'ok',
-      message: s2RecoveryAvail < s2RecoveryNeed
-        ? '从轨道返回要先离轨、再耗散近 8 km/s 的动能，代价远高于一级。提高二级回收预留，或关掉二级回收。'
-        : '二级返场推进剂够用 —— 但别忘了它是从运力里扣的。',
-    });
+    const s2Required = 200 + 1500 + 600;
+    const s2Margin = s2Available - s2Required;
+    checks.push(tiered('二级回收 Δv', kms(s2Margin), [
+      [s2Margin < 0, 'fail',
+        '从轨道返回要先离轨、再耗散近 8 km/s 的动能，代价远高于一级。提高二级回收预留，或关掉二级回收。'],
+      [s2Margin < s2Required * 0.15, 'warn', '二级返场余量很薄。'],
+      [true, 'ok', '二级返场推进剂够用 —— 但别忘了它是从运力里扣的。'],
+    ]));
   }
 
   const worst: CheckLevel = checks.some((c) => c.level === 'fail') ? 'fail'

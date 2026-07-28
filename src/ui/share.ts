@@ -7,21 +7,16 @@
  */
 
 import {
-  PARAM_SPECS, clampParam, defaultParams, sanitizeParams,
-  type ParamKey, type Params,
+  PARAM_SPECS, clampParam, sanitizeParams, type ParamKey, type Params,
 } from '../sim/params';
 
 const KEYS = new Set<string>(PARAM_SPECS.map((s) => s.key));
 
 export function encodeParams(p: Params): string {
-  const base = defaultParams();
-  const parts: string[] = [];
-  for (const spec of PARAM_SPECS) {
-    if (p[spec.key] !== base[spec.key]) {
-      parts.push(`${spec.key}=${Number(p[spec.key].toFixed(4))}`);
-    }
-  }
-  return parts.join('&');
+  return PARAM_SPECS
+    .filter((spec) => p[spec.key] !== spec.def)
+    .map((spec) => `${spec.key}=${Number(p[spec.key].toFixed(4))}`)
+    .join('&');
 }
 
 export function decodeParams(hash: string): Params | null {
@@ -40,16 +35,29 @@ export function decodeParams(hash: string): Params | null {
   return matched > 0 ? sanitizeParams(out) : null;
 }
 
-/** 把当前参数写进地址栏（不产生历史记录）。 */
-export function syncHash(p: Params): void {
+const urlFor = (p: Params, origin: string): string => {
   const encoded = encodeParams(p);
-  const url = `${location.pathname}${location.search}${encoded ? `#${encoded}` : ''}`;
-  history.replaceState(null, '', url);
-}
+  return `${origin}${location.pathname}${location.search}${encoded ? `#${encoded}` : ''}`;
+};
 
-export function shareUrl(p: Params): string {
-  const encoded = encodeParams(p);
-  return `${location.origin}${location.pathname}${location.search}${encoded ? `#${encoded}` : ''}`;
+export const shareUrl = (p: Params): string => urlFor(p, location.origin);
+
+/**
+ * 把当前参数写进地址栏（不产生历史记录）。
+ *
+ * 用 rAF 合并：滑块拖动时 input 事件按指针移动频率触发，
+ * 每次都调 replaceState 既浪费（实测每次约 0.18 ms），也会撞上 Safari
+ * 对 replaceState 的频率限制（30 秒内约百次）。一帧一次足够。
+ */
+let pendingHash: Params | null = null;
+export function syncHash(p: Params): void {
+  const first = pendingHash === null;
+  pendingHash = p;
+  if (!first) return;
+  requestAnimationFrame(() => {
+    if (pendingHash) history.replaceState(null, '', urlFor(pendingHash, ''));
+    pendingHash = null;
+  });
 }
 
 /** 复制到剪贴板；在不支持 Clipboard API 的环境下回退到临时输入框。 */

@@ -8,8 +8,8 @@ import { byId, el } from './format';
 
 export interface ParamModal {
   open(): void;
-  close(): void;
-  refresh(params: Params): void;
+  /** 参数变化后调用；弹窗关闭时是空操作 —— 没人看得见那三十多行 */
+  refresh(): void;
 }
 
 export function createModal(host: ControlHost, onApplyAll: (p: Params) => void): ParamModal {
@@ -38,19 +38,19 @@ export function createModal(host: ControlHost, onApplyAll: (p: Params) => void):
     if (e.key === 'Escape' && !backdrop.hidden) close();
   });
 
+  const refresh = () => {
+    if (backdrop.hidden) return;
+    for (const row of rows) row.sync();
+    const changed = PARAM_SPECS.filter((s) => host.get(s.key) !== s.def).length;
+    status.textContent = changed === 0 ? '当前全部为默认值' : `已修改 ${changed} 项参数`;
+  };
+
   return {
     open() {
       backdrop.hidden = false;
       body.scrollTop = 0;
+      refresh();
     },
-    close,
-    refresh(params: Params) {
-      for (const row of rows) row.sync();
-      const base = defaultParams();
-      const changed = PARAM_SPECS.filter((s) => params[s.key] !== base[s.key]).length;
-      status.textContent = changed === 0
-        ? '当前全部为默认值'
-        : `已修改 ${changed} 项参数`;
-    },
+    refresh,
   };
 }

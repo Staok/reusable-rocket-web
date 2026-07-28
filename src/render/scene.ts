@@ -15,22 +15,27 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 
 import { EARTH_RADIUS } from '../sim/constants';
-import { enuFrame } from '../sim/geo';
+import { ecefFromLatLon, enuFrame } from '../sim/geo';
 import type { Vec3 } from '../sim/vec3';
-import {
-  sampleTrack, trackActiveAt, type BodyFrame, type MissionSolution, type Track,
-} from '../sim/mission';
-import type { Vehicle } from '../sim/vehicle';
+import { sampleActive, type BodyFrame, type MissionSolution, type Track } from '../sim/mission';
+import { PAYLOAD_DRAG_AREA, type Vehicle } from '../sim/vehicle';
 
 const COLOR_VEHICLE = 0x58cdf0;
 const COLOR_BOOSTER = 0xff7a2f;
 const COLOR_PAYLOAD = 0xd8e24a;
+
+/** 发射工位的场坪半径 [m] —— 纯装饰，与物理判定用的着陆场半径无关。 */
+const LAUNCH_COMPLEX_RADIUS = 40;
+/** 自动跟随时，一级低于这个高度就抢过主视角 [m] */
+const BOOSTER_FOCUS_ALT = 140_000;
 
 export type CameraTarget = 'auto' | 'stack' | 'booster' | 'payload' | 'globe';
 
 export interface SceneView {
   load(sol: MissionSolution): void;
   update(t: number): void;
+  /** 时间没变时只重绘一帧，用于让相机拖动仍然顺滑 */
+  redraw(): void;
   setTarget(target: CameraTarget): void;
   resize(): void;
   dispose(): void;
@@ -143,30 +148,27 @@ function buildEarth(): THREE.Group {
     new THREE.MeshStandardMaterial({ color: 0x14304f, roughness: 0.95, metalness: 0.05 }),
   ));
 
-  // 经纬网：程序化生成，零下载量，也比贴图更有工程图的味道
+  // 经纬网：程序化生成，零下载量，也比贴图更有工程图的味道。
+  // 纬线与经线的差别只是"参数 u 怎么映射到经纬度"，用一个折线生成器统一。
   const pts: number[] = [];
-  const R = EARTH_RADIUS * 1.0012;
-  for (let lat = -75; lat <= 75; lat += 15) {
-    const rad = (lat * Math.PI) / 180;
-    const rr = R * Math.cos(rad);
-    const z = R * Math.sin(rad);
-    for (let i = 0; i < 180; i++) {
-      const a0 = (i / 180) * Math.PI * 2;
-      const a1 = ((i + 1) / 180) * Math.PI * 2;
-      pts.push(rr * Math.cos(a0), rr * Math.sin(a0), z, rr * Math.cos(a1), rr * Math.sin(a1), z);
+  const lift = 1.0012;
+  const polyline = (steps: number, at: (u: number) => [number, number]) => {
+    let prev = ecefFromLatLon(...at(0), EARTH_RADIUS * (lift - 1));
+    for (let i = 1; i <= steps; i++) {
+      const next = ecefFromLatLon(...at(i / steps), EARTH_RADIUS * (lift - 1));
+      pts.push(prev[0], prev[1], prev[2], next[0], next[1], next[2]);
+      prev = next;
     }
+  };
+
+  const rad = (deg: number) => (deg * Math.PI) / 180;
+  for (let lat = -75; lat <= 75; lat += 15) {
+    polyline(180, (u) => [rad(lat), u * Math.PI * 2]);
   }
   for (let lon = 0; lon < 360; lon += 15) {
-    const a = (lon * Math.PI) / 180;
-    for (let i = 0; i < 90; i++) {
-      const p0 = -Math.PI / 2 + (i / 90) * Math.PI;
-      const p1 = -Math.PI / 2 + ((i + 1) / 90) * Math.PI;
-      pts.push(
-        R * Math.cos(p0) * Math.cos(a), R * Math.cos(p0) * Math.sin(a), R * Math.sin(p0),
-        R * Math.cos(p1) * Math.cos(a), R * Math.cos(p1) * Math.sin(a), R * Math.sin(p1),
-      );
-    }
+    polyline(90, (u) => [(u - 0.5) * Math.PI, rad(lon)]);
   }
+
   const grid = new THREE.LineSegments(
     new THREE.BufferGeometry().setAttribute(
       'position', new THREE.Float32BufferAttribute(pts, 3),
@@ -262,7 +264,19 @@ function placeOnSurface(obj: THREE.Object3D, ecef: Vec3): void {
   obj.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), toVec(up).normalize());
 }
 
-/** 预生成整条轨迹的顶点，播放时只调整 drawRange —— 拖时间轴因此是 O(1)。 */
+/** 单调时间序列里 ≤ t 的元素个数（下界二分）。 */
+function countUpTo(times: Float32Array, t: number): number {
+  let lo = 0;
+  let hi = times.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (times[mid] <= t) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** 预生成整条轨迹的顶点，播放时只调整 drawRange —— 拖时间轴因此是 O(log n)。 */
 function buildTrail(track: Track, color: number): { line: THREE.Line; times: Float32Array } {
   const maxPoints = 4000;
   const stride = Math.max(1, Math.ceil(track.times.length / maxPoints));
@@ -319,10 +333,15 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
   const flightGroup = new THREE.Group();
   scene.add(flightGroup);
 
+  /** 切换焦点时给出的默认机位方向。 */
+  const DEFAULT_VIEW_DIR = new THREE.Vector3(0.62, 0.42, 0.66).normalize();
+
   let sol: MissionSolution | null = null;
   let target: CameraTarget = 'auto';
   let userAdjusted = false;
   let lastFocusKey = '';
+  /** 全局视角是否已经摆好机位 —— 摆一次就交给用户 */
+  let globeFramed = false;
 
   controls.addEventListener('start', () => { userAdjusted = true; });
 
@@ -394,7 +413,7 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     const v = next.vehicle;
 
     // 地面设施
-    const launch = track(buildPad(Math.max(28, v.guidance.padRadius * 0.7), 0x9aa6b8), earthGroup);
+    const launch = track(buildPad(LAUNCH_COMPLEX_RADIUS, 0x9aa6b8), earthGroup);
     placeOnSurface(launch, next.launchSiteEcef);
 
     const pad1 = track(buildPad(v.guidance.padRadius, COLOR_BOOSTER), earthGroup);
@@ -422,10 +441,12 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     upperPlume = makePlume(v.stage2.diameter / 2);
     upperMesh.add(upperPlume);
     fairingMesh = upperMesh.getObjectByName('fairing') ?? null;
-    fairingJettisonTime = next.events.find((e) => e.key === 'fairing')?.t ?? Infinity;
+    fairingJettisonTime = next.fairingJettisonTime;
 
+    // 荷载的可见尺寸取自仿真里给它的迎风面积，两边说的是同一个东西
+    const payloadSide = Math.sqrt(PAYLOAD_DRAG_AREA);
     payloadMesh = track(new THREE.Mesh(
-      new THREE.BoxGeometry(v.stage2.diameter * 0.5, v.stage2.diameter * 0.5, v.stage2.diameter * 0.9),
+      new THREE.BoxGeometry(payloadSide, payloadSide, payloadSide * 1.6),
       new THREE.MeshStandardMaterial({ color: COLOR_PAYLOAD, metalness: 0.6, roughness: 0.35 }),
     ), flightGroup);
 
@@ -449,31 +470,31 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     resize();
   }
 
+  /** 模型局部的箭体轴向，复用避免每帧为四个飞行体各新建一个矢量。 */
+  const MODEL_AXIS = new THREE.Vector3(0, 1, 0);
+
   /** 让模型的 +Y 轴对齐推力方向（即箭体轴向）。 */
   function orient(obj: THREE.Object3D, f: BodyFrame) {
     const axis = toVec(f.dir);
     if (axis.lengthSq() < 1e-9) axis.copy(toVec(f.pos)).normalize();
-    obj.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), axis.normalize());
+    obj.quaternion.setFromUnitVectors(MODEL_AXIS, axis.normalize());
   }
 
+  /** 摆放一个飞行体（含标记点与尾焰）。此刻不存在则整组隐藏。 */
   function place(
-    mesh: THREE.Object3D | null, key: string, t: number, source: Track, plumeMesh?: THREE.Mesh | null,
-  ): BodyFrame | null {
+    mesh: THREE.Object3D | null, key: string, t: number, source: Track,
+    plumeMesh?: THREE.Mesh | null,
+  ): void {
     const spriteMarker = markers.get(key);
-    if (!mesh) return null;
-    if (!trackActiveAt(source, t)) {
-      mesh.visible = false;
-      if (spriteMarker) spriteMarker.visible = false;
-      return null;
-    }
-    const f = sampleTrack(source, t)!;
-    mesh.visible = true;
+    if (!mesh) return;
+    const f = sampleActive(source, t);
+    mesh.visible = f !== null;
+    if (spriteMarker) spriteMarker.visible = f !== null;
+    if (!f) return;
+
     mesh.position.set(f.pos[0], f.pos[1], f.pos[2]);
     orient(mesh, f);
-    if (spriteMarker) {
-      spriteMarker.visible = true;
-      spriteMarker.position.copy(mesh.position);
-    }
+    spriteMarker?.position.copy(mesh.position);
     if (plumeMesh) {
       plumeMesh.visible = f.throttle > 0.01;
       const scale = 0.35 + f.throttle * 1.3;
@@ -482,25 +503,26 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
       plumeMesh.position.y = -radius * 4 * scale;
       (plumeMesh.material as THREE.MeshBasicMaterial).opacity = 0.28 + f.throttle * 0.55;
     }
-    return f;
   }
 
-  /** 焦点选择：默认跟随"此刻最值得看的东西"。 */
+  /** 焦点选择：默认跟随"此刻最值得看的东西"。返回 null 表示看全局。 */
   function focusFrame(t: number): { pos: THREE.Vector3; scale: number; key: string } | null {
-    if (!sol) return null;
-    const pick = (key: string, tr: Track): { key: string; f: BodyFrame } | null =>
-      trackActiveAt(tr, t) ? { key, f: sampleTrack(tr, t)! } : null;
+    if (!sol || target === 'globe') return null;
 
-    let chosen: { key: string; f: BodyFrame } | null = null;
-    if (target === 'globe') return null;
+    const pick = (key: string, tr: Track): { key: string; f: BodyFrame } | null => {
+      const f = sampleActive(tr, t);
+      return f ? { key, f } : null;
+    };
+    const ascending = () => pick('stack', sol!.stack) ?? pick('upper', sol!.upper);
+
+    let chosen: { key: string; f: BodyFrame } | null;
     if (target === 'booster') chosen = pick('booster', sol.booster);
     else if (target === 'payload') chosen = pick('payload', sol.payload);
-    else if (target === 'stack') chosen = pick('stack', sol.stack) ?? pick('upper', sol.upper);
+    else if (target === 'stack') chosen = ascending();
     else {
       // auto：一级进入回收航段后它才是主角，否则跟着上升的箭
       const booster = pick('booster', sol.booster);
-      const stack = pick('stack', sol.stack) ?? pick('upper', sol.upper);
-      chosen = booster && booster.f.alt < 140_000 ? booster : (stack ?? booster);
+      chosen = booster && booster.f.alt < BOOSTER_FOCUS_ALT ? booster : (ascending() ?? booster);
     }
     if (!chosen) return null;
 
@@ -523,16 +545,7 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     if (fairingMesh) fairingMesh.visible = t < fairingJettisonTime;
 
     for (const trail of trails) {
-      let count = 0;
-      // 时间单调递增，二分找出已飞过的点数
-      let lo = 0;
-      let hi = trail.times.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if (trail.times[mid] <= t) lo = mid + 1;
-        else hi = mid;
-      }
-      count = lo;
+      const count = countUpTo(trail.times, t);
       trail.line.geometry.setDrawRange(0, count);
       trail.line.visible = count > 1;
     }
@@ -542,8 +555,7 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
       controls.target.copy(focus.pos);
       if (!userAdjusted || focus.key !== lastFocusKey) {
         // 切换焦点时重新给一个合适的机位，之后交给用户
-        const dir = new THREE.Vector3(0.62, 0.42, 0.66).normalize();
-        camera.position.copy(focus.pos).addScaledVector(dir, focus.scale);
+        camera.position.copy(focus.pos).addScaledVector(DEFAULT_VIEW_DIR, focus.scale);
         userAdjusted = false;
         lastFocusKey = focus.key;
       } else {
@@ -554,16 +566,23 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
       }
       controls.minDistance = sol.vehicle.totalHeight * 0.6;
       controls.maxDistance = EARTH_RADIUS * 12;
+      globeFramed = false;
     } else {
       controls.target.set(0, 0, 0);
       controls.minDistance = EARTH_RADIUS * 1.15;
       controls.maxDistance = EARTH_RADIUS * 30;
-      if (lastFocusKey !== 'globe') {
+      if (!globeFramed) {
         camera.position.set(1, 0.55, 1).normalize().multiplyScalar(EARTH_RADIUS * 3.4);
-        lastFocusKey = 'globe';
+        globeFramed = true;
+        lastFocusKey = '';
       }
     }
 
+    redraw();
+  }
+
+  /** 只推进相机阻尼并出一帧，不重算任何飞行体状态。 */
+  function redraw() {
     controls.update();
     renderer.render(scene, camera);
   }
@@ -579,10 +598,12 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
   return {
     load,
     update,
+    redraw,
     setTarget(next) {
       target = next;
       userAdjusted = false;
       lastFocusKey = '';
+      globeFramed = false;
     },
     resize,
     dispose() {

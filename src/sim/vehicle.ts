@@ -22,6 +22,12 @@ const STRUCTURE_FACTOR = 1.13;
 /** 真空喷管在海平面的推力/比冲折损。 */
 const VAC_NOZZLE_SL_THRUST = 0.82;
 const VAC_NOZZLE_SL_ISP = 0.8;
+/** 整流罩相对上面级直径的放大比，以及自身的长径比。 */
+const FAIRING_DIAMETER_RATIO = 1.4;
+const FAIRING_ASPECT = 2.5;
+/** 部署后的荷载：迎风面积 [m²] 与阻力系数。渲染层按同一面积画它的尺寸。 */
+export const PAYLOAD_DRAG_AREA = 4;
+export const PAYLOAD_DRAG_CD = 1.2;
 
 export interface Stage {
   dryMass: number;
@@ -133,11 +139,11 @@ export function buildVehicle(p: Params): Vehicle {
     diameter: p.s2Diameter,
     height: stageHeight(s2Prop, p.s2Diameter),
     dragArea: Math.PI * (p.s2Diameter / 2) ** 2,
-    dragCd: 0.55,
+    dragCd: p.s2DragCd,
   };
 
-  const fairingDiameter = p.s2Diameter * 1.4;
-  const fairingHeight = fairingDiameter * 2.5;
+  const fairingDiameter = p.s2Diameter * FAIRING_DIAMETER_RATIO;
+  const fairingHeight = fairingDiameter * FAIRING_ASPECT;
   const glow =
     stage1.dryMass + stage1.propellantTotal +
     stage2.dryMass + stage2.propellantTotal +

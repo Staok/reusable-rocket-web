@@ -19,8 +19,6 @@ export const EARTH_ANGULAR_VELOCITY = 7.292115e-5;
 /** 标准重力加速度 [m/s²]，用于 Isp → 有效排气速度换算 */
 export const G0 = 9.80665;
 
-/** 海平面大气密度 [kg/m³] */
-export const RHO_SEA_LEVEL = 1.225;
 /** 卡门线 [m]：以上视为真空 */
 export const KARMAN_LINE = 100_000;
 /** 干空气气体常数 [J/(kg·K)] */
@@ -47,7 +45,7 @@ const LAYERS: ReadonlyArray<{ h: number; rho: number; scale: number }> = [
 /** 大气密度 [kg/m³]，高度低于 0 按海平面处理，高于卡门线返回 0。 */
 export function density(altitude: number): number {
   if (altitude >= KARMAN_LINE) return 0;
-  if (altitude <= 0) return RHO_SEA_LEVEL;
+  if (altitude <= 0) return LAYERS[0].rho;
   let layer = LAYERS[0];
   for (let i = LAYERS.length - 1; i >= 0; i--) {
     if (altitude >= LAYERS[i].h) {

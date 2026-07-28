@@ -3,7 +3,7 @@
  */
 
 import { EARTH_ANGULAR_VELOCITY, EARTH_RADIUS, MU_EARTH } from './constants';
-import { cross, dot, normalize, norm, rotateZ, type Vec3 } from './vec3';
+import { cross, norm, normalize, rejectFrom, rotateZ, scale, sub, type Vec3 } from './vec3';
 
 /** 高度（相对球体表面）[m] */
 export const altitudeOf = (pos: Vec3): number => norm(pos) - EARTH_RADIUS;
@@ -92,10 +92,13 @@ export function orbitElements(pos: Vec3, vel: Vec3): OrbitElements {
 export const circularVelocity = (alt: number): number =>
   Math.sqrt(MU_EARTH / (EARTH_RADIUS + alt));
 
-/** 沿地表的大圆距离 [m]（两个位置矢量之间）。 */
-export function groundDistance(a: Vec3, b: Vec3): number {
-  const ua = normalize(a);
-  const ub = normalize(b);
-  const c = Math.max(-1, Math.min(1, dot(ua, ub)));
-  return EARTH_RADIUS * Math.acos(c);
+/** 把任意位置沿径向投到地表。与坐标系无关，输入输出同系。 */
+export const surfaceOf = (pos: Vec3): Vec3 => scale(normalize(pos), EARTH_RADIUS);
+
+/**
+ * 相对着陆场的水平偏差 [m] —— 着陆成败就靠这个数判定。
+ * 两个位置必须在同一坐标系、同一时刻。
+ */
+export function padMissDistance(pos: Vec3, padPos: Vec3): number {
+  return norm(rejectFrom(sub(pos, padPos), normalize(pos)));
 }

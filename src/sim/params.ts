@@ -32,6 +32,10 @@ export interface ParamSpec {
   options?: ChoiceOption[];
 }
 
+/** 一级回收方式的取值 —— 参数表与 isRTLS() 共用，避免裸字面量。 */
+export const RECOVERY_RTLS = 0;
+export const RECOVERY_ASDS = 1;
+
 export const GROUP_LABELS: Record<ParamGroup, string> = {
   mission: '任务剖面',
   stage1: '一级 · 助推级',
@@ -63,10 +67,10 @@ const SPECS = [
   },
   {
     key: 'recoveryMode', label: '一级回收方式', unit: '', min: 0, max: 1, step: 1,
-    def: 1, group: 'mission', primary: true, digits: 0, kind: 'choice',
+    def: RECOVERY_ASDS, group: 'mission', primary: true, digits: 0, kind: 'choice',
     options: [
-      { value: 0, label: '返回发射场 (RTLS)', hint: '掉头反推飞回起点，精度最高，但反推要吃掉大量推进剂，运力损失最大。' },
-      { value: 1, label: '海上平台 (ASDS)', hint: '顺着弹道继续下降，落在下靶区的驳船上。省推进剂，运力损失小。' },
+      { value: RECOVERY_RTLS, label: '返回发射场 (RTLS)', hint: '掉头反推飞回起点，精度最高，但反推要吃掉大量推进剂，运力损失最大。' },
+      { value: RECOVERY_ASDS, label: '海上平台 (ASDS)', hint: '顺着弹道继续下降，落在下靶区的驳船上。省推进剂，运力损失小。' },
     ],
     hint: '决定一级是掉头飞回发射场，还是顺势落在下靶区的海上平台。',
   },
@@ -157,7 +161,12 @@ const SPECS = [
   {
     key: 's2Diameter', label: '直径', unit: 'm', min: 1.5, max: 10, step: 0.1,
     def: 3.7, group: 'stage2', digits: 1,
-    hint: '同时决定整流罩尺寸 —— 整流罩按此直径的 1.4 倍生成。',
+    hint: '同时决定整流罩尺寸 —— 整流罩直径按此值放大生成。',
+  },
+  {
+    key: 's2DragCd', label: '阻力系数', unit: '', min: 0.2, max: 1.2, step: 0.05,
+    def: 0.55, group: 'stage2', digits: 2,
+    hint: '仅在二级仍处于大气层内、以及开启二级回收后的再入段起作用。',
   },
   {
     key: 's2ThrottleMin', label: '最小节流', unit: '%', min: 20, max: 100, step: 5,
@@ -255,9 +264,6 @@ export function sanitizeParams(raw: Partial<Record<string, number>>): Params {
   }
   return out;
 }
-
-export const RECOVERY_RTLS = 0;
-export const RECOVERY_ASDS = 1;
 
 /** 格式化一个参数值用于显示（含单位）。 */
 export function formatParam(key: ParamKey, value: number): string {

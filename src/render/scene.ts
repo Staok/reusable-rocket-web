@@ -106,6 +106,7 @@ function buildStage2(v: Vehicle, withFairing: boolean): THREE.Group {
       }),
     );
     cone.position.y = h + fh / 2;
+    cone.name = 'fairing';
     g.add(cone);
   }
   return g;
@@ -333,16 +334,37 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
   let payloadMesh: THREE.Object3D | null = null;
   let plume: THREE.Mesh | null = null;
   let boosterPlume: THREE.Mesh | null = null;
+  let upperPlume: THREE.Mesh | null = null;
+  let fairingMesh: THREE.Object3D | null = null;
+  let fairingJettisonTime = Infinity;
   const markers = new Map<string, THREE.Sprite>();
   const trails: Array<{ line: THREE.Line; times: Float32Array }> = [];
 
+  /**
+   * 卸下上一次任务的全部对象并释放显存。
+   * 每次改参数重新发射都会走这里；只从场景图里摘掉而不 dispose，
+   * 几何体与材质会一直留在 GPU 上，反复试参数十几次之后就能明显看出泄漏。
+   */
   function clearScene() {
-    for (const obj of disposables) obj.parent?.remove(obj);
+    for (const root of disposables) {
+      root.parent?.remove(root);
+      root.traverse((obj) => {
+        const mesh = obj as Partial<THREE.Mesh> & Partial<THREE.Sprite>;
+        mesh.geometry?.dispose();
+        const material = mesh.material;
+        for (const m of Array.isArray(material) ? material : material ? [material] : []) {
+          (m as THREE.MeshBasicMaterial).map?.dispose();
+          m.dispose();
+        }
+      });
+    }
     disposables.length = 0;
     trails.length = 0;
     markers.clear();
     stackMesh = boosterMesh = upperMesh = null;
-    payloadMesh = plume = boosterPlume = null;
+    payloadMesh = plume = boosterPlume = upperPlume = null;
+    fairingMesh = null;
+    fairingJettisonTime = Infinity;
   }
 
   const track = <T extends THREE.Object3D>(obj: T, parent: THREE.Object3D): T => {
@@ -360,6 +382,7 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
       }),
     );
     mesh.rotation.x = Math.PI; // 锥尖朝下（沿箭体 −Y）
+    mesh.userData.radius = radius;
     return mesh;
   }
 
@@ -396,6 +419,10 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     boosterMesh.add(boosterPlume);
 
     upperMesh = track(buildStage2(v, true), flightGroup);
+    upperPlume = makePlume(v.stage2.diameter / 2);
+    upperMesh.add(upperPlume);
+    fairingMesh = upperMesh.getObjectByName('fairing') ?? null;
+    fairingJettisonTime = next.events.find((e) => e.key === 'fairing')?.t ?? Infinity;
 
     payloadMesh = track(new THREE.Mesh(
       new THREE.BoxGeometry(v.stage2.diameter * 0.5, v.stage2.diameter * 0.5, v.stage2.diameter * 0.9),
@@ -450,8 +477,9 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     if (plumeMesh) {
       plumeMesh.visible = f.throttle > 0.01;
       const scale = 0.35 + f.throttle * 1.3;
+      const radius = plumeMesh.userData.radius as number;
       plumeMesh.scale.set(1, scale, 1);
-      plumeMesh.position.y = -(sol!.vehicle.stage1.diameter * 0.9) * scale * 2;
+      plumeMesh.position.y = -radius * 4 * scale;
       (plumeMesh.material as THREE.MeshBasicMaterial).opacity = 0.28 + f.throttle * 0.55;
     }
     return f;
@@ -490,8 +518,9 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
 
     place(stackMesh, 'stack', t, sol.stack, plume);
     place(boosterMesh, 'booster', t, sol.booster, boosterPlume);
-    place(upperMesh, 'upper', t, sol.upper);
+    place(upperMesh, 'upper', t, sol.upper, upperPlume);
     place(payloadMesh, 'payload', t, sol.payload);
+    if (fairingMesh) fairingMesh.visible = t < fairingJettisonTime;
 
     for (const trail of trails) {
       let count = 0;

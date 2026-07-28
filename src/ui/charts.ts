@@ -127,8 +127,14 @@ export function createCharts(): ChartPanel {
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = canvas.clientWidth || 300;
     const h = canvas.clientHeight || 76;
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
+    const pw = Math.round(w * dpr);
+    const ph = Math.round(h * dpr);
+    // 只在尺寸真的变了时才改 width/height —— 赋值会重建整个后备缓冲，
+    // 每帧四张图都重建足以吃掉一帧的预算。
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
+    }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);

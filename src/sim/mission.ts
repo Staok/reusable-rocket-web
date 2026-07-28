@@ -15,7 +15,7 @@ import {
 } from './dynamics';
 import {
   altitudeOf, carriedVelocity, ecefFromLatLon, ecefToEci, enuFrame,
-  omegaFor, orbitElements, padMissDistance, surfaceOf, type OrbitElements,
+  circularVelocity, omegaFor, orbitElements, padMissDistance, surfaceOf, type OrbitElements,
 } from './geo';
 import {
   REENTRY_WINDOW, ascentDirection, circularizeDirection, downrangeDirection, flightPathAngle,
@@ -246,9 +246,17 @@ function record(track: Track, t: number, b: BodyState, c: Control, f: BodyForces
   track.frames.push(makeFrame(b, c, f));
 }
 
+/** 相位切换点的时间分辨率 [s]：二分细化到这个精度就收手。 */
+const STOP_REFINE_TOLERANCE = 1e-3;
+
 /**
  * 通用积分驱动：给定受力配置、制导律与停止条件，推进到停止或超时。
  * 上升、反推、再入、着陆全部复用这一个循环。
+ *
+ * 停止条件只能在步末判定，因此**跨过条件的那一步必须回头细化**：轨道机动时
+ * 一步 0.5 s 就是十几 m/s 的 Δv，而近地点高度对 Δv 的灵敏度约 1.8 km 每 m/s ——
+ * 不细化的话，一步就能让"400 km 圆轨道"变成 415×445 km。触地、关机、
+ * 再入窗口同理，所以细化做在这个通用循环里，而不是逐个相位打补丁。
  */
 function propagate(start: BodyState, t0: number, opt: PropagateOptions): PropagateResult {
   let b = start;
@@ -267,22 +275,42 @@ function propagate(start: BodyState, t0: number, opt: PropagateOptions): Propaga
 
   while (t < end) {
     const alt = altitudeOf(b.pos);
-    let c = opt.control(b, t);
-    const dt = Math.min(stepSize(alt, c.throttle > 0), end - t);
-    if (c.throttle > 0) {
-      c = { throttle: throttleForBurn(b, opt.forces, c.throttle, dt), dir: c.dir };
-    }
+    const cmd = opt.control(b, t);
+    const dt = Math.min(stepSize(alt, cmd.throttle > 0), end - t);
+    /** 按给定步长走一步（油门先缩到"刚好烧完剩余推进剂"）。 */
+    const advance = (h: number): BodyState => rk4Step(
+      b,
+      opt.forces,
+      cmd.throttle > 0
+        ? { throttle: throttleForBurn(b, opt.forces, cmd.throttle, h), dir: cmd.dir }
+        : cmd,
+      h,
+    );
 
     if (opt.track && t >= nextRecord - 1e-9) {
-      record(opt.track, t, b, c, opt.forces);
+      record(opt.track, t, b, cmd, opt.forces);
       nextRecord = t + recordInterval(alt);
     }
 
-    b = rk4Step(b, opt.forces, c, dt);
-    t += dt;
+    let next = advance(dt);
+    const reason = opt.stop(next, t + dt);
+    if (reason) {
+      // 二分出刚好触发条件的那一刻。hi 一侧始终满足条件，因此返回的状态必然是
+      // 一个真实的越界点，只是把越界量压到了容差以内。
+      let lo = 0;
+      let hi = dt;
+      while (hi - lo > STOP_REFINE_TOLERANCE) {
+        const mid = (lo + hi) / 2;
+        if (opt.stop(advance(mid), t + mid)) hi = mid;
+        else lo = mid;
+      }
+      b = advance(hi);
+      t += hi;
+      return finish(reason);
+    }
 
-    const reason = opt.stop(b, t);
-    if (reason) return finish(reason);
+    b = next;
+    t += dt;
   }
 
   return finish('timeout');
@@ -510,16 +538,19 @@ function solveAscent(
   // —— 圆化点火：把近地点抬到目标高度 ——
   // 上限保护：远地点被推离目标一倍以上说明构型或姿态有问题，继续烧只会把轨道
   // 拉得更扁，及时停手并如实上报，而不是一路烧到燃料耗尽还宣称"入轨"。
-  const periTarget = g.targetOrbitAlt - Math.max(2000, g.targetOrbitAlt * 0.02);
+  // 关机判据就是"圆化"这个词的定义：速度达到当地圆轨道速度 √(μ/r)。
+  // 不能写成"近地点 ≥ 目标高度"—— 点火点本身就在目标高度上，近地点是从下方
+  // **渐近**逼近点火半径、只在正圆那一瞬间相等的，浮点上差几厘米就永远不成立，
+  // 燃烧会一路冲到安全网才停手（实测得到 400×900 km 而不是 400×400 km）。
+  // 速度穿越圆轨道速度则是一次干净的横截穿越，配合二分细化可精确到米级。
   const apoCeiling = g.targetOrbitAlt * 2 + 100_000;
   const circ = propagate(upper, coast.t, {
     forces: f2,
     control: (b) => ({ throttle: 1, dir: circularizeDirection(b.pos, b.vel) }),
     stop: (b) => {
       if (b.propellant <= s2Reserve + 1e-6) return 'depleted';
-      const el = orbitElements(b.pos, b.vel);
-      if (el.periapsisAlt >= periTarget) return 'circular';
-      if (el.apoapsisAlt > apoCeiling) return 'overshoot';
+      if (norm(b.vel) >= circularVelocity(altitudeOf(b.pos))) return 'circular';
+      if (orbitElements(b.pos, b.vel).apoapsisAlt > apoCeiling) return 'overshoot';
       return null;
     },
     maxDuration: 600,
@@ -528,7 +559,7 @@ function solveAscent(
   upper = circ.body;
 
   const orbit = orbitElements(upper.pos, upper.vel);
-  const orbitAchieved = orbit.periapsisAlt >= Math.min(140_000, periTarget);
+  const orbitAchieved = orbit.periapsisAlt >= Math.min(140_000, g.targetOrbitAlt);
   events.push({
     t: circ.t,
     key: orbitAchieved ? 'orbit' : 'orbit-fail',

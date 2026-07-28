@@ -162,8 +162,11 @@ export type LateralMode = 'full' | 'velocity';
  * 尾部朝前自由下降时的终端速度 [m/s]：重力与阻力平衡处的速度。
  * 着陆点火要减掉的就是它 —— 发射前预检与实际制导都以此为准，两处才不会各说各话。
  */
+/** TERMINAL_REF_ALT 是编译期常量，这一次查表没必要在十几万次调用里重复。 */
+const TERMINAL_REF_DENSITY = density(TERMINAL_REF_ALT);
+
 export const terminalDescentSpeed = (mass: number, stage: Stage, gLocal = G0): number =>
-  Math.sqrt((2 * mass * gLocal) / (density(TERMINAL_REF_ALT) * RETRO_DRAG_CD * stage.dragArea));
+  Math.sqrt((2 * mass * gLocal) / (TERMINAL_REF_DENSITY * RETRO_DRAG_CD * stage.dragArea));
 
 /** 净减速度的下限 [m/s²]：推力还不足以抵消重力时，剖面仍需一个正数才有意义。 */
 const MIN_BRAKING_ACCEL = 0.5;

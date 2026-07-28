@@ -72,36 +72,66 @@ function layerAt(h: number): { h: number; T: number; L: number; p: number } {
   return LAYERS[0];
 }
 
-/** 大气温度 [K]。[US1976] 分段线性；顶界以上按 186.946 K 等温外推。 */
-export function temperature(altitude: number): number {
+/**
+ * 单条缓存的大气状态。
+ *
+ * 一个积分步里，derivative / dragAccel / thrustAt / ispAt / machNumber 会拿
+ * **同一个**高度反复查大气：实测一次 RTLS 解算里 pressure() 被调用 345 万次、
+ * layerAt() 553 万次，而 derivative() 只有 95 万次，整条 CPU 剖面里 pressure
+ * 自身就占 22.6%。这些调用的参数完全相同，命中率接近 100%，
+ * 一次 layerAt + 一次幂运算就够服务全部消费者。
+ *
+ * 缓存不改变任何返回值 —— 同一输入仍然得到同一输出，只是不再重算。
+ */
+let cachedAlt = NaN;
+let cachedT = LAYERS[0].T;
+let cachedP = LAYERS[0].p;
+
+function evaluate(altitude: number): void {
+  if (altitude === cachedAlt) return;
+  cachedAlt = altitude;
+
+  // 温度：[US1976] 分段线性；顶界以上按 186.946 K 等温外推
   const h = Math.min(MODEL_TOP, Math.max(0, altitude));
   const b = layerAt(h);
-  return b.T + b.L * (h - b.h);
+  cachedT = b.T + b.L * (h - b.h);
+
+  // 压强：[US1976] 的闭式解 —— 梯度层 p = p_b·(T/T_b)^(−g₀/(R·L))，
+  // 等温层 p = p_b·exp(−g₀·(h−h_b)/(R·T_b))。用表中公布的基准压强作层界起点，
+  // 因此各层界与官方表逐位吻合。
+  if (altitude >= ATMOSPHERE_TOP) cachedP = 0;
+  else if (altitude > MODEL_TOP) {
+    cachedP = TOP_P * Math.exp((-G0 * (altitude - MODEL_TOP)) / (R_AIR * TOP_T));
+  } else if (b.L === 0) {
+    cachedP = b.p * Math.exp((-G0 * (h - b.h)) / (R_AIR * b.T));
+  } else {
+    cachedP = b.p * (cachedT / b.T) ** (-G0 / (R_AIR * b.L));
+  }
 }
 
-/**
- * 大气压强 [Pa]。[US1976] 的闭式解：
- *   梯度层 L≠0：p = p_b·(T/T_b)^(−g₀/(R·L))
- *   等温层 L=0：p = p_b·exp(−g₀·(h−h_b)/(R·T_b))
- * 用表中公布的基准压强作层界起点，故各层界与官方表逐位吻合。
- */
+/** 大气温度 [K]。 */
+export function temperature(altitude: number): number {
+  evaluate(altitude);
+  return cachedT;
+}
+
+/** 大气压强 [Pa]。 */
 export function pressure(altitude: number): number {
-  if (altitude >= ATMOSPHERE_TOP) return 0;
-  const h = Math.max(0, altitude);
-  if (h > MODEL_TOP) return TOP_P * Math.exp((-G0 * (h - MODEL_TOP)) / (R_AIR * TOP_T));
-  const b = layerAt(h);
-  if (b.L === 0) return b.p * Math.exp((-G0 * (h - b.h)) / (R_AIR * b.T));
-  const T = b.T + b.L * (h - b.h);
-  return b.p * (T / b.T) ** (-G0 / (R_AIR * b.L));
+  evaluate(altitude);
+  return cachedP;
 }
 
 /** 大气密度 [kg/m³]，由状态方程 ρ = p/(R·T) 导出。 */
-export const density = (altitude: number): number =>
-  altitude >= ATMOSPHERE_TOP ? 0 : pressure(altitude) / (R_AIR * temperature(altitude));
+export function density(altitude: number): number {
+  evaluate(altitude);
+  return cachedP > 0 ? cachedP / (R_AIR * cachedT) : 0;
+}
 
 /** 声速 [m/s]：a = √(γRT)。 */
-export const speedOfSound = (altitude: number): number =>
-  Math.sqrt(GAMMA * R_AIR * temperature(altitude));
+export function speedOfSound(altitude: number): number {
+  evaluate(altitude);
+  return Math.sqrt(GAMMA * R_AIR * cachedT);
+}
 
 /** 马赫数。声速恒 > 0，无需特判。 */
 export const machNumber = (speed: number, altitude: number): number =>
@@ -112,7 +142,10 @@ export const machNumber = (speed: number, altitude: number): number =>
  * 火箭发动机的推力 F = ṁ·v_e + A_e·(p_e − p_a)，随环境压强线性变化，
  * 因此这个比值就是海平面值与真空值之间的插值系数。
  */
-export const pressureRatio = (altitude: number): number => pressure(altitude) / LAYERS[0].p;
+export function pressureRatio(altitude: number): number {
+  evaluate(altitude);
+  return cachedP / LAYERS[0].p;
+}
 
 /**
  * 阻力系数对马赫数的相对变化（跨声速阻力峰）。
@@ -122,23 +155,24 @@ export const pressureRatio = (altitude: number): number => pressure(altitude) / 
  * 本表只负责相对变化，故归一到 Mach 0 处为 1.0。
  * 这是**工程近似**，不是某型火箭的实测风洞数据。
  */
-const CD_TABLE: ReadonlyArray<readonly [number, number]> = [
-  [0.0, 0.30], [0.5, 0.30], [0.8, 0.42], [1.0, 0.72],
-  [1.2, 0.68], [2.0, 0.48], [3.0, 0.38], [5.0, 0.32], [10.0, 0.30],
-];
-const CD_REFERENCE = CD_TABLE[0][1];
+// 拆成两条扁平数组而不是元组数组：这个函数每次解算要跑近百万次，
+// 元组解构会为每次比较建一个中间对象，实测占到 CPU 剖面的 7.7%。
+const CD_MACH = new Float64Array([0.0, 0.5, 0.8, 1.0, 1.2, 2.0, 3.0, 5.0, 10.0]);
+const CD_VALUE = new Float64Array([0.30, 0.30, 0.42, 0.72, 0.68, 0.48, 0.38, 0.32, 0.30]);
+const CD_LAST = CD_MACH.length - 1;
+const CD_REFERENCE = CD_VALUE[0];
 
 /** 按马赫数插值得到相对阻力系数（再乘以外形的 Cd 基准值）。 */
 export function dragCoefficientFactor(mach: number): number {
-  const last = CD_TABLE[CD_TABLE.length - 1];
-  const m = Math.max(0, Math.min(last[0], mach));
-  for (let i = 1; i < CD_TABLE.length; i++) {
-    const [m1, c1] = CD_TABLE[i];
+  const m = Math.max(0, Math.min(CD_MACH[CD_LAST], mach));
+  for (let i = 1; i <= CD_LAST; i++) {
+    const m1 = CD_MACH[i];
     if (m <= m1) {
-      const [m0, c0] = CD_TABLE[i - 1];
+      const m0 = CD_MACH[i - 1];
+      const c0 = CD_VALUE[i - 1];
       const t = m1 === m0 ? 0 : (m - m0) / (m1 - m0);
-      return (c0 + (c1 - c0) * t) / CD_REFERENCE;
+      return (c0 + (CD_VALUE[i] - c0) * t) / CD_REFERENCE;
     }
   }
-  return last[1] / CD_REFERENCE;
+  return CD_VALUE[CD_LAST] / CD_REFERENCE;
 }

@@ -67,6 +67,22 @@ describe('发射前预检', () => {
     expect(ok.report.stage1.success).toBe(true);
   });
 
+  it('预检判"绿"的回收构型必须真的能落回来', () => {
+    // 解析 Δv 账算不出真实的失败机制（预留不足时制导会低权限长烧、把推进剂
+    // 耗在半空），所以它天然偏乐观。判"充足"的门槛必须留足这段差价 ——
+    // 实测 ASDS 的成功下界在 8%（摔）与 9%（成）之间。
+    for (const pct of [3, 5, 8]) {
+      const { budget, report } = compare(`预留 ${pct}%`, { s1RecoveryPropellant: pct });
+      expect(report.stage1.success).toBe(false);
+      expect(budget.checks.find((c) => c.label === '回收 Δv 余量')?.level).not.toBe('ok');
+    }
+    for (const pct of [12, 15]) {
+      const { budget, report } = compare(`预留 ${pct}%`, { s1RecoveryPropellant: pct });
+      expect(report.stage1.success).toBe(true);
+      expect(budget.checks.find((c) => c.label === '回收 Δv 余量')?.level).toBe('ok');
+    }
+  });
+
   it('Δv 瀑布各项之和等于总需求', () => {
     const b = computeBudget(buildVehicle(defaultParams()));
     const sum = b.items.reduce((acc, i) => acc + (i.kind === 'need' ? i.value : -i.value), 0);

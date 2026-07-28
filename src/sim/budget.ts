@@ -14,10 +14,20 @@ import { circularVelocity } from './geo';
 import { BRAKING_THROTTLE, terminalDescentSpeed } from './guidance';
 import { isRTLS, thrustAt, type Vehicle } from './vehicle';
 
-/** 着陆点火时刻箭体仍带着多少比例的回收推进剂 —— 用于估算那一刻的质量。 */
+/** 触地时刻箭体仍带着多少比例的回收推进剂 —— 用于估算着陆推重比与终端速度。 */
 const LANDING_MASS_FRACTION = 0.35;
-/** 回收余量低于这个值就算"很薄"[m/s] */
-const THIN_RECOVERY_MARGIN = 1200;
+/**
+ * 回收余量低于这个值就不算"充足"[m/s]。
+ *
+ * 这个门槛看着很高，是有原因的：解析 Δv 账**算不出**真实的失败机制。预留不足时，
+ * 箭体在下降段落后于速度剖面，制导律只能长时间低权限地烧，推进剂被消耗在半空中，
+ * 实际花费远高于理想的齐奥尔科夫斯基估算。所以判"绿"必须留出这段差价。
+ *
+ * 标定依据（默认构型实测）：ASDS 回收的成功下界在 8%~10% 之间 —— 9% 摔、10% 成。
+ * 此处取 1600 m/s，恰好把 9% 压进"警告"、把 10% 放进"充足"。改动物理内核后
+ * 需要重新核对，tests/budget.test.ts 里有对应的回归用例。
+ */
+const THIN_RECOVERY_MARGIN = 1600;
 /** 入轨余量低于这个值就算"很薄"[m/s] */
 const THIN_ORBIT_MARGIN = 400;
 
@@ -186,7 +196,9 @@ export function computeBudget(v: Vehicle): Budget {
       [recoveryMargin < 0, 'fail', isRTLS(g)
         ? `返回发射场需要掉头反推，还差 ${Math.abs(recoveryMargin).toFixed(0)} m/s。提高回收推进剂预留，或改用海上平台回收。`
         : `回收推进剂不足 ${Math.abs(recoveryMargin).toFixed(0)} m/s，一级回不来。`],
-      [recoveryMargin < THIN_RECOVERY_MARGIN, 'warn', '回收余量很薄，着陆时可能把推进剂用尽。'],
+      [recoveryMargin < THIN_RECOVERY_MARGIN, 'warn',
+        '账面上够，但这只是理想估算。预留偏薄时一级会落后于减速剖面，'
+        + '制导只能长时间低权限地烧，实际消耗远高于账面 —— 结果以实际解算为准。'],
       [true, 'ok', '返场推进剂充足。'],
     ]),
   ];

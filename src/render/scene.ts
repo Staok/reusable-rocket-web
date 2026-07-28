@@ -1,0 +1,565 @@
+/**
+ * three.js 渲染层。
+ *
+ * 尺度是这里最棘手的问题：地球半径 6371 km，火箭全长 66 m，相差十万倍。
+ * 原版的做法是把火箭放大 500 倍（于是它高 21 km）、着陆场放大 1000 倍
+ * （于是半径 100 km，两个场坪完全重叠），"精确着陆"因此失去视觉意义。
+ *
+ * 这里全部按真实尺度建模，改用两个手段解决可见性：
+ *   · 对数深度缓冲，让近处的米级细节和远处的千公里同框而不 z-fighting；
+ *   · 每个飞行体额外挂一个屏幕尺寸恒定的标记点，远景下仍然看得见它在哪。
+ * 于是"火箭落在 45 m 的场坪里"这件事，凑近看是真的。
+ */
+
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+
+import { EARTH_RADIUS } from '../sim/constants';
+import { enuFrame } from '../sim/geo';
+import type { Vec3 } from '../sim/vec3';
+import {
+  sampleTrack, trackActiveAt, type BodyFrame, type MissionSolution, type Track,
+} from '../sim/mission';
+import type { Vehicle } from '../sim/vehicle';
+
+const COLOR_VEHICLE = 0x58cdf0;
+const COLOR_BOOSTER = 0xff7a2f;
+const COLOR_PAYLOAD = 0xd8e24a;
+
+export type CameraTarget = 'auto' | 'stack' | 'booster' | 'payload' | 'globe';
+
+export interface SceneView {
+  load(sol: MissionSolution): void;
+  update(t: number): void;
+  setTarget(target: CameraTarget): void;
+  resize(): void;
+  dispose(): void;
+}
+
+const toVec = (v: Vec3) => new THREE.Vector3(v[0], v[1], v[2]);
+
+/** 由参数生成箭体：改直径、改推进剂量，模型会跟着变 —— 这正是原版缺的那一环。 */
+function buildStage1(v: Vehicle): THREE.Group {
+  const g = new THREE.Group();
+  const r = v.stage1.diameter / 2;
+  const h = v.stage1.height;
+
+  const body = new THREE.Mesh(
+    new THREE.CylinderGeometry(r, r, h, 28, 1),
+    new THREE.MeshStandardMaterial({ color: 0xd6dbe4, metalness: 0.35, roughness: 0.45 }),
+  );
+  body.position.y = h / 2;
+  g.add(body);
+
+  const dark = new THREE.MeshStandardMaterial({ color: 0x2a2f38, metalness: 0.5, roughness: 0.6 });
+
+  // 发动机裙
+  const skirt = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.96, r * 1.02, h * 0.045, 24), dark);
+  skirt.position.y = h * 0.022;
+  g.add(skirt);
+
+  // 栅格舵：四片，靠近顶端
+  for (let i = 0; i < 4; i++) {
+    const fin = new THREE.Mesh(new THREE.BoxGeometry(r * 0.14, r * 1.1, r * 0.75), dark);
+    const a = (i * Math.PI) / 2;
+    fin.position.set(Math.cos(a) * r * 1.35, h * 0.9, Math.sin(a) * r * 1.35);
+    fin.rotation.y = -a;
+    g.add(fin);
+  }
+
+  // 着陆腿：四条，收在箭体下部
+  for (let i = 0; i < 4; i++) {
+    const leg = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.07, r * 0.05, h * 0.16, 8), dark);
+    const a = (i * Math.PI) / 2 + Math.PI / 4;
+    leg.position.set(Math.cos(a) * r * 1.05, h * 0.075, Math.sin(a) * r * 1.05);
+    leg.rotation.z = -Math.cos(a) * 0.28;
+    leg.rotation.x = Math.sin(a) * 0.28;
+    g.add(leg);
+  }
+  return g;
+}
+
+function buildStage2(v: Vehicle, withFairing: boolean): THREE.Group {
+  const g = new THREE.Group();
+  const r = v.stage2.diameter / 2;
+  const h = v.stage2.height;
+  const shell = new THREE.MeshStandardMaterial({ color: 0xb9c2d0, metalness: 0.4, roughness: 0.4 });
+
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(r, r, h, 24, 1), shell);
+  body.position.y = h / 2;
+  g.add(body);
+
+  const nozzle = new THREE.Mesh(
+    new THREE.CylinderGeometry(r * 0.2, r * 0.42, h * 0.16, 16),
+    new THREE.MeshStandardMaterial({ color: 0x35302c, metalness: 0.7, roughness: 0.5 }),
+  );
+  nozzle.position.y = -h * 0.08;
+  g.add(nozzle);
+
+  if (withFairing) {
+    const fr = v.fairingDiameter / 2;
+    const fh = v.fairingHeight;
+    const cone = new THREE.Mesh(
+      new THREE.CylinderGeometry(fr * 0.06, fr, fh, 28, 1, true),
+      new THREE.MeshStandardMaterial({
+        color: 0xe9edf3, metalness: 0.2, roughness: 0.55, side: THREE.DoubleSide,
+      }),
+    );
+    cone.position.y = h + fh / 2;
+    g.add(cone);
+  }
+  return g;
+}
+
+/** 屏幕尺寸恒定的标记点，保证远景下也能看见飞行体在哪。 */
+function marker(color: number): THREE.Sprite {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 64;
+  const ctx = canvas.getContext('2d')!;
+  const grd = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+  const hex = `#${color.toString(16).padStart(6, '0')}`;
+  grd.addColorStop(0, hex);
+  grd.addColorStop(0.35, hex);
+  grd.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = grd;
+  ctx.fillRect(0, 0, 64, 64);
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: new THREE.CanvasTexture(canvas),
+    sizeAttenuation: false,
+    depthTest: false,
+    transparent: true,
+  }));
+  sprite.scale.setScalar(0.022);
+  sprite.renderOrder = 5;
+  return sprite;
+}
+
+function buildEarth(): THREE.Group {
+  const group = new THREE.Group();
+
+  group.add(new THREE.Mesh(
+    new THREE.SphereGeometry(EARTH_RADIUS, 96, 64),
+    new THREE.MeshStandardMaterial({ color: 0x14304f, roughness: 0.95, metalness: 0.05 }),
+  ));
+
+  // 经纬网：程序化生成，零下载量，也比贴图更有工程图的味道
+  const pts: number[] = [];
+  const R = EARTH_RADIUS * 1.0012;
+  for (let lat = -75; lat <= 75; lat += 15) {
+    const rad = (lat * Math.PI) / 180;
+    const rr = R * Math.cos(rad);
+    const z = R * Math.sin(rad);
+    for (let i = 0; i < 180; i++) {
+      const a0 = (i / 180) * Math.PI * 2;
+      const a1 = ((i + 1) / 180) * Math.PI * 2;
+      pts.push(rr * Math.cos(a0), rr * Math.sin(a0), z, rr * Math.cos(a1), rr * Math.sin(a1), z);
+    }
+  }
+  for (let lon = 0; lon < 360; lon += 15) {
+    const a = (lon * Math.PI) / 180;
+    for (let i = 0; i < 90; i++) {
+      const p0 = -Math.PI / 2 + (i / 90) * Math.PI;
+      const p1 = -Math.PI / 2 + ((i + 1) / 90) * Math.PI;
+      pts.push(
+        R * Math.cos(p0) * Math.cos(a), R * Math.cos(p0) * Math.sin(a), R * Math.sin(p0),
+        R * Math.cos(p1) * Math.cos(a), R * Math.cos(p1) * Math.sin(a), R * Math.sin(p1),
+      );
+    }
+  }
+  const grid = new THREE.LineSegments(
+    new THREE.BufferGeometry().setAttribute(
+      'position', new THREE.Float32BufferAttribute(pts, 3),
+    ),
+    new THREE.LineBasicMaterial({ color: 0x4b7fb5, transparent: true, opacity: 0.28 }),
+  );
+  group.add(grid);
+
+  // 大气辉光：菲涅耳边缘发光，背面渲染
+  const glow = new THREE.Mesh(
+    new THREE.SphereGeometry(EARTH_RADIUS * 1.028, 64, 48),
+    new THREE.ShaderMaterial({
+      transparent: true,
+      side: THREE.BackSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      uniforms: {},
+      vertexShader: `
+        varying vec3 vN; varying vec3 vP;
+        void main() {
+          vN = normalize(normalMatrix * normal);
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          vP = mv.xyz;
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: `
+        varying vec3 vN; varying vec3 vP;
+        void main() {
+          float rim = pow(1.0 - abs(dot(normalize(vN), normalize(-vP))), 2.2);
+          gl_FragColor = vec4(vec3(0.28, 0.6, 1.0) * rim, rim * 0.85);
+        }`,
+    }),
+  );
+  glow.renderOrder = -1;
+  group.add(glow);
+
+  return group;
+}
+
+function buildStars(): THREE.Points {
+  const n = 2600;
+  const pos = new Float32Array(n * 3);
+  const R = EARTH_RADIUS * 260;
+  for (let i = 0; i < n; i++) {
+    const u = Math.random() * 2 - 1;
+    const a = Math.random() * Math.PI * 2;
+    const s = Math.sqrt(1 - u * u);
+    pos[i * 3] = R * s * Math.cos(a);
+    pos[i * 3 + 1] = R * s * Math.sin(a);
+    pos[i * 3 + 2] = R * u;
+  }
+  return new THREE.Points(
+    new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(pos, 3)),
+    new THREE.PointsMaterial({
+      color: 0xffffff, size: 1.4, sizeAttenuation: false, transparent: true, opacity: 0.8,
+    }),
+  );
+}
+
+/** 场坪：圆盘 + 外圈 + 中心十字，按真实半径建模。 */
+function buildPad(radius: number, color: number): THREE.Group {
+  const g = new THREE.Group();
+  const disc = new THREE.Mesh(
+    new THREE.CircleGeometry(radius, 48),
+    new THREE.MeshStandardMaterial({ color: 0x2a2f38, roughness: 0.9, side: THREE.DoubleSide }),
+  );
+  disc.rotation.x = -Math.PI / 2;
+  g.add(disc);
+
+  const ring = new THREE.Mesh(
+    new THREE.RingGeometry(radius * 0.86, radius, 48),
+    new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, transparent: true, opacity: 0.9 }),
+  );
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.y = 0.6;
+  g.add(ring);
+
+  const beam = new THREE.Mesh(
+    new THREE.CylinderGeometry(radius * 0.1, radius * 0.1, radius * 40, 8, 1, true),
+    new THREE.MeshBasicMaterial({
+      color, transparent: true, opacity: 0.12, side: THREE.DoubleSide, depthWrite: false,
+    }),
+  );
+  beam.position.y = radius * 20;
+  g.add(beam);
+  return g;
+}
+
+/** 把一个 ECEF 位置上的物体摆正：+Y 朝天。 */
+function placeOnSurface(obj: THREE.Object3D, ecef: Vec3): void {
+  obj.position.set(ecef[0], ecef[1], ecef[2]);
+  const { up } = enuFrame(ecef);
+  obj.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), toVec(up).normalize());
+}
+
+/** 预生成整条轨迹的顶点，播放时只调整 drawRange —— 拖时间轴因此是 O(1)。 */
+function buildTrail(track: Track, color: number): { line: THREE.Line; times: Float32Array } {
+  const maxPoints = 4000;
+  const stride = Math.max(1, Math.ceil(track.times.length / maxPoints));
+  const count = Math.ceil(track.times.length / stride);
+  const pos = new Float32Array(count * 3);
+  const times = new Float32Array(count);
+  for (let i = 0, j = 0; i < track.times.length; i += stride, j++) {
+    const p = track.frames[i].pos;
+    pos[j * 3] = p[0];
+    pos[j * 3 + 1] = p[1];
+    pos[j * 3 + 2] = p[2];
+    times[j] = track.times[i];
+  }
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geom.setDrawRange(0, 0);
+  const line = new THREE.Line(
+    geom,
+    new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.75 }),
+  );
+  line.frustumCulled = false;
+  return { line, times };
+}
+
+export function createScene(canvas: HTMLCanvasElement): SceneView {
+  const renderer = new THREE.WebGLRenderer({
+    canvas, antialias: true, logarithmicDepthBuffer: true,
+  });
+  renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+  renderer.setClearColor(0x010206, 1);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(48, 1, 1, EARTH_RADIUS * 400);
+
+  const controls = new OrbitControls(camera, canvas);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+  controls.rotateSpeed = 0.55;
+  controls.zoomSpeed = 1.1;
+  controls.enablePan = false;
+
+  scene.add(new THREE.AmbientLight(0xffffff, 0.34));
+  const sun = new THREE.DirectionalLight(0xfff3e0, 2.6);
+  sun.position.set(1, 0.42, 0.65).multiplyScalar(EARTH_RADIUS * 12);
+  scene.add(sun);
+
+  scene.add(buildStars());
+
+  /** 地固系内容（地面设施）挂在这个组里，按 ω·t 旋转即可与惯性系保持一致。 */
+  const earthGroup = new THREE.Group();
+  earthGroup.add(buildEarth());
+  scene.add(earthGroup);
+
+  const flightGroup = new THREE.Group();
+  scene.add(flightGroup);
+
+  let sol: MissionSolution | null = null;
+  let target: CameraTarget = 'auto';
+  let userAdjusted = false;
+  let lastFocusKey = '';
+
+  controls.addEventListener('start', () => { userAdjusted = true; });
+
+  // 复用的可变对象
+  const disposables: THREE.Object3D[] = [];
+  let stackMesh: THREE.Group | null = null;
+  let boosterMesh: THREE.Group | null = null;
+  let upperMesh: THREE.Group | null = null;
+  let payloadMesh: THREE.Object3D | null = null;
+  let plume: THREE.Mesh | null = null;
+  let boosterPlume: THREE.Mesh | null = null;
+  const markers = new Map<string, THREE.Sprite>();
+  const trails: Array<{ line: THREE.Line; times: Float32Array }> = [];
+
+  function clearScene() {
+    for (const obj of disposables) obj.parent?.remove(obj);
+    disposables.length = 0;
+    trails.length = 0;
+    markers.clear();
+    stackMesh = boosterMesh = upperMesh = null;
+    payloadMesh = plume = boosterPlume = null;
+  }
+
+  const track = <T extends THREE.Object3D>(obj: T, parent: THREE.Object3D): T => {
+    parent.add(obj);
+    disposables.push(obj);
+    return obj;
+  };
+
+  function makePlume(radius: number): THREE.Mesh {
+    const mesh = new THREE.Mesh(
+      new THREE.ConeGeometry(radius * 0.9, radius * 8, 16, 1, true),
+      new THREE.MeshBasicMaterial({
+        color: 0xffb066, transparent: true, opacity: 0.65,
+        blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+      }),
+    );
+    mesh.rotation.x = Math.PI; // 锥尖朝下（沿箭体 −Y）
+    return mesh;
+  }
+
+  function load(next: MissionSolution) {
+    clearScene();
+    sol = next;
+    userAdjusted = false;
+    lastFocusKey = '';
+    const v = next.vehicle;
+
+    // 地面设施
+    const launch = track(buildPad(Math.max(28, v.guidance.padRadius * 0.7), 0x9aa6b8), earthGroup);
+    placeOnSurface(launch, next.launchSiteEcef);
+
+    const pad1 = track(buildPad(v.guidance.padRadius, COLOR_BOOSTER), earthGroup);
+    placeOnSurface(pad1, next.padS1Ecef);
+
+    if (next.padS2Ecef) {
+      const pad2 = track(buildPad(v.guidance.padRadius, COLOR_VEHICLE), earthGroup);
+      placeOnSurface(pad2, next.padS2Ecef);
+    }
+
+    // 飞行体
+    stackMesh = track(new THREE.Group(), flightGroup);
+    stackMesh.add(buildStage1(v));
+    const upperOnStack = buildStage2(v, true);
+    upperOnStack.position.y = v.stage1.height;
+    stackMesh.add(upperOnStack);
+    plume = makePlume(v.stage1.diameter / 2);
+    stackMesh.add(plume);
+
+    boosterMesh = track(buildStage1(v), flightGroup);
+    boosterPlume = makePlume(v.stage1.diameter / 2);
+    boosterMesh.add(boosterPlume);
+
+    upperMesh = track(buildStage2(v, true), flightGroup);
+
+    payloadMesh = track(new THREE.Mesh(
+      new THREE.BoxGeometry(v.stage2.diameter * 0.5, v.stage2.diameter * 0.5, v.stage2.diameter * 0.9),
+      new THREE.MeshStandardMaterial({ color: COLOR_PAYLOAD, metalness: 0.6, roughness: 0.35 }),
+    ), flightGroup);
+
+    for (const [key, color] of [
+      ['stack', COLOR_VEHICLE], ['booster', COLOR_BOOSTER],
+      ['upper', COLOR_VEHICLE], ['payload', COLOR_PAYLOAD],
+    ] as const) {
+      markers.set(key, track(marker(color), flightGroup));
+    }
+
+    for (const [t, color] of [
+      [next.stack, COLOR_VEHICLE], [next.upper, COLOR_VEHICLE],
+      [next.booster, COLOR_BOOSTER], [next.payload, COLOR_PAYLOAD],
+    ] as const) {
+      if (t.times.length < 2) continue;
+      const trail = buildTrail(t, color);
+      track(trail.line, flightGroup);
+      trails.push(trail);
+    }
+
+    resize();
+  }
+
+  /** 让模型的 +Y 轴对齐推力方向（即箭体轴向）。 */
+  function orient(obj: THREE.Object3D, f: BodyFrame) {
+    const axis = toVec(f.dir);
+    if (axis.lengthSq() < 1e-9) axis.copy(toVec(f.pos)).normalize();
+    obj.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), axis.normalize());
+  }
+
+  function place(
+    mesh: THREE.Object3D | null, key: string, t: number, source: Track, plumeMesh?: THREE.Mesh | null,
+  ): BodyFrame | null {
+    const spriteMarker = markers.get(key);
+    if (!mesh) return null;
+    if (!trackActiveAt(source, t)) {
+      mesh.visible = false;
+      if (spriteMarker) spriteMarker.visible = false;
+      return null;
+    }
+    const f = sampleTrack(source, t)!;
+    mesh.visible = true;
+    mesh.position.set(f.pos[0], f.pos[1], f.pos[2]);
+    orient(mesh, f);
+    if (spriteMarker) {
+      spriteMarker.visible = true;
+      spriteMarker.position.copy(mesh.position);
+    }
+    if (plumeMesh) {
+      plumeMesh.visible = f.throttle > 0.01;
+      const scale = 0.35 + f.throttle * 1.3;
+      plumeMesh.scale.set(1, scale, 1);
+      plumeMesh.position.y = -(sol!.vehicle.stage1.diameter * 0.9) * scale * 2;
+      (plumeMesh.material as THREE.MeshBasicMaterial).opacity = 0.28 + f.throttle * 0.55;
+    }
+    return f;
+  }
+
+  /** 焦点选择：默认跟随"此刻最值得看的东西"。 */
+  function focusFrame(t: number): { pos: THREE.Vector3; scale: number; key: string } | null {
+    if (!sol) return null;
+    const pick = (key: string, tr: Track): { key: string; f: BodyFrame } | null =>
+      trackActiveAt(tr, t) ? { key, f: sampleTrack(tr, t)! } : null;
+
+    let chosen: { key: string; f: BodyFrame } | null = null;
+    if (target === 'globe') return null;
+    if (target === 'booster') chosen = pick('booster', sol.booster);
+    else if (target === 'payload') chosen = pick('payload', sol.payload);
+    else if (target === 'stack') chosen = pick('stack', sol.stack) ?? pick('upper', sol.upper);
+    else {
+      // auto：一级进入回收航段后它才是主角，否则跟着上升的箭
+      const booster = pick('booster', sol.booster);
+      const stack = pick('stack', sol.stack) ?? pick('upper', sol.upper);
+      chosen = booster && booster.f.alt < 140_000 ? booster : (stack ?? booster);
+    }
+    if (!chosen) return null;
+
+    const size = sol.vehicle.totalHeight;
+    // 贴近地面时拉近看着陆细节，高空时拉远看弹道
+    const alt = Math.max(0, chosen.f.alt);
+    const scale = size * (alt < 2000 ? 3.5 : alt < 60_000 ? 9 : 26);
+    return { pos: toVec(chosen.f.pos), scale, key: chosen.key };
+  }
+
+  function update(t: number) {
+    if (!sol) return;
+
+    earthGroup.rotation.z = sol.omega * t;
+
+    place(stackMesh, 'stack', t, sol.stack, plume);
+    place(boosterMesh, 'booster', t, sol.booster, boosterPlume);
+    place(upperMesh, 'upper', t, sol.upper);
+    place(payloadMesh, 'payload', t, sol.payload);
+
+    for (const trail of trails) {
+      let count = 0;
+      // 时间单调递增，二分找出已飞过的点数
+      let lo = 0;
+      let hi = trail.times.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (trail.times[mid] <= t) lo = mid + 1;
+        else hi = mid;
+      }
+      count = lo;
+      trail.line.geometry.setDrawRange(0, count);
+      trail.line.visible = count > 1;
+    }
+
+    const focus = focusFrame(t);
+    if (focus) {
+      controls.target.copy(focus.pos);
+      if (!userAdjusted || focus.key !== lastFocusKey) {
+        // 切换焦点时重新给一个合适的机位，之后交给用户
+        const dir = new THREE.Vector3(0.62, 0.42, 0.66).normalize();
+        camera.position.copy(focus.pos).addScaledVector(dir, focus.scale);
+        userAdjusted = false;
+        lastFocusKey = focus.key;
+      } else {
+        // 跟随时保持用户选定的相对方位与距离
+        const offset = camera.position.clone().sub(controls.target);
+        const wanted = THREE.MathUtils.clamp(offset.length(), focus.scale * 0.12, focus.scale * 14);
+        camera.position.copy(focus.pos).addScaledVector(offset.normalize(), wanted);
+      }
+      controls.minDistance = sol.vehicle.totalHeight * 0.6;
+      controls.maxDistance = EARTH_RADIUS * 12;
+    } else {
+      controls.target.set(0, 0, 0);
+      controls.minDistance = EARTH_RADIUS * 1.15;
+      controls.maxDistance = EARTH_RADIUS * 30;
+      if (lastFocusKey !== 'globe') {
+        camera.position.set(1, 0.55, 1).normalize().multiplyScalar(EARTH_RADIUS * 3.4);
+        lastFocusKey = 'globe';
+      }
+    }
+
+    controls.update();
+    renderer.render(scene, camera);
+  }
+
+  function resize() {
+    const w = canvas.clientWidth || 1;
+    const h = canvas.clientHeight || 1;
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+  }
+
+  return {
+    load,
+    update,
+    setTarget(next) {
+      target = next;
+      userAdjusted = false;
+      lastFocusKey = '';
+    },
+    resize,
+    dispose() {
+      clearScene();
+      controls.dispose();
+      renderer.dispose();
+    },
+  };
+}

@@ -1,0 +1,68 @@
+import { describe, expect, it } from 'vitest';
+import { defaultParams, RECOVERY_RTLS, type Params } from '../src/sim/params';
+import { buildVehicle } from '../src/sim/vehicle';
+import { solveMission } from '../src/sim/mission';
+import { computeBudget } from '../src/sim/budget';
+
+/** 预检的判定应当与真实解算结果方向一致。 */
+function compare(label: string, o: Partial<Params>) {
+  const v = buildVehicle({ ...defaultParams(), ...o });
+  const b = computeBudget(v);
+  const r = solveMission(v).report;
+  console.log(
+    `${label.padEnd(22)} 预检 ${b.level.padEnd(4)} `
+    + `入轨余量 ${(b.margin / 1000).toFixed(2).padStart(6)} km/s  `
+    + `回收余量 ${(b.recoveryMargin / 1000).toFixed(2).padStart(6)} km/s  ‖  `
+    + `实测 入轨 ${r.orbitAchieved ? '✔' : '✘'}  一级 ${r.stage1.success ? '✔' : '✘'}`,
+  );
+  return { budget: b, report: r };
+}
+
+describe('发射前预检', () => {
+  it('默认构型应判为可行，且实测确实可行', () => {
+    const { budget, report } = compare('默认', {});
+    expect(budget.level).not.toBe('fail');
+    expect(budget.margin).toBeGreaterThan(0);
+    expect(report.orbitAchieved).toBe(true);
+    expect(report.stage1.success).toBe(true);
+  });
+
+  it('推重比不足会被拦下', () => {
+    const { budget } = compare('3 台发动机', { s1EngineCount: 3 });
+    expect(budget.level).toBe('fail');
+    expect(budget.checks.find((c) => c.label === '起飞推重比')?.level).toBe('fail');
+  });
+
+  it('荷载过重时入轨余量为负', () => {
+    const { budget, report } = compare('荷载 28 t', { payloadMass: 28000 });
+    expect(budget.margin).toBeLessThan(0);
+    expect(report.orbitAchieved).toBe(false);
+  });
+
+  it('回收预留过少时回收余量为负', () => {
+    const { budget, report } = compare('预留 4%', { s1RecoveryPropellant: 4 });
+    expect(budget.recoveryMargin).toBeLessThan(0);
+    expect(report.stage1.success).toBe(false);
+  });
+
+  it('着陆点火台数过多会被判为无法悬停', () => {
+    const { budget } = compare('着陆点 3 台', { s1LandingEngines: 3 });
+    expect(budget.checks.find((c) => c.label === '着陆推重比')?.level).toBe('fail');
+  });
+
+  it('RTLS 在低预留下会被判回收余量不足', () => {
+    const low = compare('RTLS 预留 10%', { recoveryMode: RECOVERY_RTLS, s1RecoveryPropellant: 10 });
+    expect(low.budget.recoveryMargin).toBeLessThan(0);
+    expect(low.report.stage1.success).toBe(false);
+
+    const ok = compare('RTLS 预留 19%', { recoveryMode: RECOVERY_RTLS, s1RecoveryPropellant: 19 });
+    expect(ok.budget.recoveryMargin).toBeGreaterThan(0);
+    expect(ok.report.stage1.success).toBe(true);
+  });
+
+  it('Δv 瀑布各项之和等于总需求', () => {
+    const b = computeBudget(buildVehicle(defaultParams()));
+    const sum = b.items.reduce((acc, i) => acc + (i.kind === 'need' ? i.value : -i.value), 0);
+    expect(sum).toBeCloseTo(b.required, 6);
+  });
+});

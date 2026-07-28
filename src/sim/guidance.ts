@@ -18,7 +18,10 @@
  */
 
 import { altitudeOf, carriedVelocity, enuFrame, orbitElements } from './geo';
-import { clampThrottle, gravityAccel, type BodyState, type Control } from './dynamics';
+import { density } from './constants';
+import {
+  clampThrottle, gravityAccel, RETRO_DRAG_CD, type BodyState, type Control,
+} from './dynamics';
 import {
   clampTilt, dot, lincomb, norm, normalize, rejectFrom, scale, sub, type Vec3,
 } from './vec3';
@@ -132,6 +135,10 @@ const BRAKING_THROTTLE = 0.9;
 const LATERAL_PRIORITY_ALT = 4000;
 /** 为对准着陆场最多愿意"多花"的时间 [s] */
 const MAX_HOVER_WAIT = 18;
+/** 估算终端速度时的参考高度 —— 着陆点火大致发生在这个高度量级 [m] */
+const TERMINAL_REF_ALT = 1500;
+/** 点火高度相对理论最小值的安全裕度 */
+const IGNITION_MARGIN = 1.7;
 
 export interface LandingTelemetry {
   /** 相对着陆场中心的水平偏差 [m] */
@@ -202,6 +209,18 @@ export function landingControl(
   // 只有反馈项 K·(v_profile − v) 时，一旦贴上剖面误差归零、命令退化为悬停，
   // 箭体就以恒定速度一路砸下去 —— 这正是原版"点火了却停不住"的数学根源。
   const aNet = Math.max(0.5, maxAccel * BRAKING_THROTTLE - gLocal);
+
+  // —— 气动减速优先：太高就不点火 ——
+  // 恒加速度剖面不知道大气的存在，在四十公里高、每秒一点四公里时它会喊"立刻全力制动"。
+  // 但箭体尾部朝前、栅格舵展开，穿过稠密大气后必然收敛到终端速度（两百多 m/s），
+  // 这段减速是免费的。只有当高度逼近"从终端速度刹停所需的距离"时点火才有意义 ——
+  // 这正是真实一级在五公里上下才点着陆发动机的原因。
+  const terminalSpeed = Math.sqrt(
+    (2 * body.mass * gLocal) / (density(TERMINAL_REF_ALT) * RETRO_DRAG_CD * stage.dragArea),
+  );
+  const ignitionCeiling = ((terminalSpeed * terminalSpeed) / (2 * aNet)) * IGNITION_MARGIN + FLARE_ALT;
+  if (alt > ignitionCeiling) return { throttle: 0, dir: up };
+
   const hEff = Math.max(0, alt - FLARE_ALT);
   const braking = hEff > 0;
   let vTarget = braking

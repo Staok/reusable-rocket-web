@@ -10,8 +10,13 @@ import { altitudeOf, carriedVelocity } from './geo';
 import { add, lincomb, norm, scale, sub, type Vec3 } from './vec3';
 import { exhaustVelocity, ispAt, thrustAt, type Stage } from './vehicle';
 
-/** 尾部朝前（发动机先行）时的阻力系数：平底钝体，远高于头部朝前的流线值。 */
-export const RETRO_DRAG_CD = 1.1;
+/**
+ * 尾部朝前（发动机先行）时的阻力系数。
+ * 平底钝体本身约 1.2~1.4，再加上展开的栅格舵与裸露的发动机舱，
+ * 取 1.6 —— 正是这份阻力替箭体免费消耗掉大部分再入动能，
+ * 数值偏小会让着陆点火被迫从四十公里就开始，把推进剂烧在半空中。
+ */
+export const RETRO_DRAG_CD = 1.6;
 
 export interface BodyState {
   pos: Vec3;

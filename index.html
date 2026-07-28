@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>可回收火箭 · 全程飞行模拟</title>
+<meta name="description" content="一枚参数完全可调的两级可回收火箭，从点火、级间分离、入轨部署，到一级返场着陆的全过程三维模拟。" />
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>🚀</text></svg>" />
+</head>
+<body>
+
+<header class="topbar">
+  <a class="brand" href="#prep">
+    <span class="brand-mark">▲</span>
+    <span class="brand-text">可回收火箭 <em>全程飞行模拟</em></span>
+  </a>
+  <nav class="tabs" id="tabs">
+    <button class="tab is-active" data-view="prep">准备</button>
+    <button class="tab tab-launch" data-view="launch">发射！</button>
+  </nav>
+</header>
+
+<main>
+  <!-- ════════════════ 准备 ════════════════ -->
+  <section class="view is-active" id="view-prep">
+    <div class="hero">
+      <div class="hero-inner">
+        <p class="eyebrow">两级入轨 · 一级回收 · 全程可解算</p>
+        <h1>把一枚火箭<br />送上轨道，再让它回来。</h1>
+        <p class="lede">
+          一级点火七十秒后穿过最大动压，两分钟后关机分离，随即掉头准备返场；
+          二级继续把有效载荷推向几百公里外的圆轨道。
+          下面每一个数字都会真实改变这条弹道 —— 包括它会不会失败。
+        </p>
+        <div class="hero-cta">
+          <button class="btn btn-primary" id="hero-configure">调整参数</button>
+          <button class="btn btn-ghost" id="hero-launch">直接发射 →</button>
+        </div>
+        <div class="scroll-hint" aria-hidden="true"><span>向下滚动</span><i></i></div>
+      </div>
+      <div class="hero-glow" aria-hidden="true"></div>
+    </div>
+
+    <div class="page">
+      <section class="block">
+        <header class="block-head">
+          <h2>主要参数</h2>
+          <p>拖动即可改变整条弹道。下方的可行性预检会实时跟着变。</p>
+        </header>
+        <div class="primary-grid" id="primary-params"></div>
+      </section>
+
+      <section class="block">
+        <header class="block-head">
+          <h2>发射前预检</h2>
+          <p>点火之前先用齐奥尔科夫斯基公式算清楚：这个构型行不行，差多少。</p>
+        </header>
+        <div class="verdict" id="verdict"></div>
+        <div class="check-grid" id="checks"></div>
+      </section>
+
+      <section class="block">
+        <header class="block-head">
+          <h2>Δv 预算</h2>
+          <p>速度增量是火箭的货币。这张图说明它被花在了哪里。</p>
+        </header>
+        <div class="waterfall" id="waterfall"></div>
+      </section>
+
+      <section class="block">
+        <header class="block-head">
+          <h2>全部参数</h2>
+          <p>
+            这里只读。要修改请点
+            <button class="btn btn-inline" id="open-modal">打开全部可调参数</button>
+          </p>
+        </header>
+        <div class="derived" id="derived"></div>
+        <div class="readout" id="readout"></div>
+      </section>
+
+      <section class="block block-launch">
+        <div class="launch-cta">
+          <div>
+            <h2>准备就绪</h2>
+            <p id="cta-note">整条轨迹会在点击后一次性解算完成，然后你可以随意拖动时间轴回看。</p>
+          </div>
+          <div class="launch-cta-actions">
+            <button class="btn btn-ghost" id="share-btn">复制分享链接</button>
+            <button class="btn btn-primary btn-lg" id="launch-btn">发射！</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </section>
+
+  <!-- ════════════════ 发射 ════════════════ -->
+  <section class="view" id="view-launch">
+    <div class="stage-wrap">
+      <canvas id="scene"></canvas>
+
+      <div class="hud hud-left" id="hud-left"></div>
+      <div class="hud hud-right" id="hud-right"></div>
+
+      <div class="event-toast" id="event-toast"></div>
+
+      <div class="cam-bar" id="cam-bar"></div>
+
+      <button class="panel-toggle" id="charts-toggle" title="遥测曲线">遥测</button>
+      <aside class="charts" id="charts"></aside>
+
+      <div class="report" id="report" hidden></div>
+
+      <div class="timeline" id="timeline"></div>
+    </div>
+  </section>
+</main>
+
+<!-- ════════════════ 全参数弹窗 ════════════════ -->
+<div class="modal-backdrop" id="modal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <header class="modal-head">
+      <div>
+        <h2 id="modal-title">全部可调参数</h2>
+        <p>每一项都可以拖动或直接输入。旁边的 ↺ 恢复该项默认值。</p>
+      </div>
+      <button class="btn btn-ghost" id="reset-all">全部恢复默认</button>
+    </header>
+    <div class="modal-body" id="modal-body"></div>
+    <footer class="modal-foot">
+      <span class="modal-status" id="modal-status"></span>
+      <button class="btn btn-primary" id="modal-confirm">确认</button>
+    </footer>
+  </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+
+<script type="module" src="./src/main.ts"></script>
+</body>
+</html>

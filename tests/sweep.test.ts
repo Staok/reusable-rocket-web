@@ -14,7 +14,7 @@ function row(label: string, o: Partial<Params>) {
 
 describe('parameter sweeps', () => {
   it('ASDS 回收推进剂预留', () => {
-    const out = [13, 14, 15, 16, 17, 18, 20, 22].map((p) =>
+    const out = [8, 10, 11, 13, 15, 17, 18, 20].map((p) =>
       row(`ASDS 预留 ${p}%`, { s1RecoveryPropellant: p }));
     console.log('\n' + out.join('\n'));
   });

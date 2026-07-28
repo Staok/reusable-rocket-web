@@ -58,6 +58,13 @@ export interface BodyFrame {
   speed: number;
   /** 动压 [Pa] */
   q: number;
+  /**
+   * 当前推力 [N]。与 propellant 同理：积分器本就精确知道它，不该让消费方
+   * 用 accelG×mass 倒推 —— 一来 sampleTrack 对 accelG 与 mass 是各自独立插值的，
+   * 两者乘积在插值时刻不等于任何一帧的真实推力；二来 accelG 的语义随时可能
+   * 扩展成含气动的真实过载，那时倒推会静默地算错。
+   */
+  thrust: number;
   /** 过载 [g]，仅计推力贡献 */
   accelG: number;
 }
@@ -155,6 +162,9 @@ export function sampleTrack(track: Track, t: number): BodyFrame | null {
     alt: mix(a.alt, b.alt),
     speed: mix(a.speed, b.speed),
     q: mix(a.q, b.q),
+    // 推力与油门一样是阶跃量（点火/关机没有中间态），跟着最近的那一帧走，
+    // 插值会在关机瞬间画出一段并不存在的"半推力"
+    thrust: k < 0.5 ? a.thrust : b.thrust,
     accelG: mix(a.accelG, b.accelG),
   };
 }
@@ -185,6 +195,18 @@ export function currentEvent(events: MissionEvent[], t: number): MissionEvent | 
   }
   return found;
 }
+
+// ── 入轨判据 ───────────────────────────────────────────────────────────────
+
+/** 近地点低于此高度的轨道会很快被大气拖垮，不算入轨 [m]。 */
+const ORBIT_DECAY_FLOOR = 140_000;
+/** 与目标高度的允许偏差：绝对值下限 [m] 与相对比例，取大者。 */
+const ORBIT_MIN_TOLERANCE = 10_000;
+const ORBIT_REL_TOLERANCE = 0.05;
+/** 判"圆轨道"的偏心率上限。 */
+const ORBIT_ECCENTRICITY_LIMIT = 0.02;
+/** 荷载分离弹簧给出的相对速度 [m/s]，真实任务是这个量级。 */
+const DEPLOY_SEPARATION_SPEED = 0.5;
 
 // ── 积分驱动 ───────────────────────────────────────────────────────────────
 
@@ -237,6 +259,7 @@ function makeFrame(b: BodyState, c: Control, f: BodyForces): BodyFrame {
     alt,
     speed: norm(airRelativeVelocity(b.pos, b.vel, f.omega)),
     q: dynamicPressure(b.pos, b.vel, f.omega),
+    thrust,
     accelG: b.mass > 0 ? thrust / b.mass / G0 : 0,
   };
 }
@@ -333,8 +356,10 @@ const inertForces = (omega: number): BodyForces => ({
   dragArea: PAYLOAD_DRAG_AREA, dragCd: PAYLOAD_DRAG_CD, omega,
 });
 
-/** 回收段：箭体尾部朝前，用钝体阻力系数；engines 指明这一段点几台。 */
-const recoveryForces = (stage: Stage, omega: number, engines: number): BodyForces => ({
+/** 回收段：箭体尾部朝前，用钝体阻力系数；engines 指明这一段点几台，默认点满。 */
+const recoveryForces = (
+  stage: Stage, omega: number, engines = stage.engineCount,
+): BodyForces => ({
   stage, engines, dragArea: stage.dragArea, dragCd: RETRO_DRAG_CD, omega,
 });
 
@@ -502,6 +527,17 @@ function solveAscent(
   const fairingDue = (b: BodyState): boolean =>
     hasFairing && altitudeOf(b.pos) >= v.fairingJettisonAlt;
 
+  /**
+   * 跑一段可能被抛罩打断的航段：断了就甩掉整流罩再把剩下的跑完。
+   * 抛罩只可能发生一次（jettisonFairing 会清掉 hasFairing），所以最多重入一次。
+   */
+  const throughFairing = (
+    leg: (from: BodyState, t0: number) => PropagateResult, from: BodyState, t0: number,
+  ): PropagateResult => {
+    const r = leg(from, t0);
+    return r.reason === 'fairing' ? leg(jettisonFairing(r.body, r.t), r.t) : r;
+  };
+
   const burnToApoapsis = (from: BodyState, t0: number): PropagateResult =>
     propagate(from, t0, {
       forces: f2,
@@ -518,11 +554,7 @@ function solveAscent(
       track: upperTrack,
     });
 
-  r = burnToApoapsis(upper, r.t);
-  while (r.reason === 'fairing') {
-    upper = jettisonFairing(r.body, r.t);
-    r = burnToApoapsis(upper, r.t);
-  }
+  r = throughFairing(burnToApoapsis, upper, r.t);
   upper = r.body;
 
   if (r.reason === 'crash') {
@@ -550,10 +582,7 @@ function solveAscent(
       track: upperTrack,
     });
 
-  let coast = coastToApoapsis(upper, r.t);
-  while (coast.reason === 'fairing') {
-    coast = coastToApoapsis(jettisonFairing(coast.body, coast.t), coast.t);
-  }
+  const coast = throughFairing(coastToApoapsis, upper, r.t);
   upper = coast.body;
   if (coast.reason === 'crash') {
     return abort(coast.t, upper, '任务失败', '弹道未能出大气层');
@@ -587,17 +616,29 @@ function solveAscent(
   upper = circ.body;
 
   const orbit = orbitElements(upper.pos, upper.vel);
-  // 判"入轨"要同时满足两件事：轨道确实是闭合且不会立刻衰减的（近地点高于 140 km），
-  // 以及它确实是**用户要的那条轨道**。只用 140 km 作门槛的话，请求 210 km 却只
-  // 达成 160×167 km 也会被判成功 —— 差了 24% 还宣称达标，说不过去。
-  const orbitAchieved = orbit.periapsisAlt >= Math.max(140_000, g.targetOrbitAlt * 0.85);
+  // 判"入轨"要同时满足三件事，缺一不可：
+  //   1. 轨道闭合且不会立刻衰减 —— 近地点高于 140 km；
+  //   2. 确实是**用户要的那条**高度 —— 只用第 1 条的话，请求 210 km 却只达成
+  //      160×167 km 也算成功，差了 24% 还宣称达标；
+  //   3. 确实是**圆**轨道 —— 只看近地点的话，400×900 km 会被判成"400 km 入轨"，
+  //      而这正是圆化关机判据刚刚修掉的那个失败。
+  // 容差用"绝对值与相对值取大"：纯相对值在 200 km 目标上放过 30 km 偏差，
+  // 在 1200 km 目标上却要放过 180 km。
+  const orbitTolerance = Math.max(ORBIT_MIN_TOLERANCE, g.targetOrbitAlt * ORBIT_REL_TOLERANCE);
+  const orbitAchieved = orbit.periapsisAlt >= ORBIT_DECAY_FLOOR
+    && orbit.periapsisAlt >= g.targetOrbitAlt - orbitTolerance
+    && orbit.eccentricity < ORBIT_ECCENTRICITY_LIMIT;
   events.push({
     t: circ.t,
     key: orbitAchieved ? 'orbit' : 'orbit-fail',
     label: orbitAchieved ? '入轨' : '入轨未达标',
     detail: `近地点 ${(orbit.periapsisAlt / 1000).toFixed(0)} km · `
       + `远地点 ${(orbit.apoapsisAlt / 1000).toFixed(0)} km · `
-      + `偏心率 ${orbit.eccentricity.toFixed(4)}`,
+      + `偏心率 ${orbit.eccentricity.toFixed(4)}`
+      // 圆化段自己的诊断不该被扔掉：烧到燃料耗尽、或被上限保护拦下，
+      // 都是用户需要知道的原因
+      + (circ.reason === 'depleted' ? ' · 二级推进剂耗尽' : '')
+      + (circ.reason === 'overshoot' ? ' · 姿态异常，圆化被安全上限拦下' : ''),
   });
 
   // —— 部署荷载 ——
@@ -644,10 +685,16 @@ function solveAscent(
 
 // ── 回收段 ─────────────────────────────────────────────────────────────────
 
-/** 未成功的着陆战报。attempted=false 表示压根没进回收航段。 */
-const noSuccess = (reason: string, attempted: boolean): LandingReport => ({
+/**
+ * 未成功的着陆战报。attempted=false 表示压根没进回收航段。
+ * propellantLeft 要如实传进来 —— "被自己推上天"这类失败恰恰是余料最有诊断价值的时候，
+ * 一律写 0 等于把最该看的数字抹掉。
+ */
+const noSuccess = (
+  reason: string, attempted: boolean, propellantLeft = 0,
+): LandingReport => ({
   attempted, success: false, missDistance: NaN, touchdownSpeed: NaN,
-  propellantLeft: attempted ? 0 : NaN, reason,
+  propellantLeft: attempted ? propellantLeft : NaN, reason,
 });
 
 /** 把惯性系位置投影到地固系的地表点 —— 用于确定着陆场坐标。 */
@@ -682,12 +729,12 @@ interface DescentOptions {
  */
 function runDescent(
   input: DescentInput, g: GuidanceConfig, opt: DescentOptions,
-): { body: BodyState; t: number; reason: string } {
+): PropagateResult {
   const { stage, padEcef, omega } = input;
   // 三段点火各有各的台数：反推掉头要大推力（全部），再入减速点几台，着陆只点一台。
   // 真实猎鹰 9 正是这样作业的 —— 若再入也点满 9 台，每秒会烧掉 2.5 t 推进剂，
   // 预留比例改动 1% 还不够这段点火烧 2 秒，回收成败就会呈现出不连续的跳变。
-  const boostForces = recoveryForces(stage, omega, stage.engineCount);
+  const boostForces = recoveryForces(stage, omega);
   const entryForces = recoveryForces(stage, omega, stage.entryEngines);
   const landForces = recoveryForces(stage, omega, stage.landingEngines);
   const track = opt.rec?.track;
@@ -806,7 +853,7 @@ function runDescent(
     }
   }
 
-  return { body: descent.body, t: descent.t, reason: descent.reason };
+  return descent;
 }
 
 /** 只消除水平速度、不追位置时，箭体自然停住的地固系落点。 */
@@ -817,8 +864,6 @@ function naturalLandingSite(input: DescentInput, g: GuidanceConfig): Vec3 {
 
 /** 着陆点火后爬升超过这个高度即判定为"被自己推上天"，停止积分 [m]。 */
 const RUNAWAY_CLIMB = 3000;
-/** 荷载分离弹簧给出的相对速度 [m/s]，真实任务是这个量级。 */
-const DEPLOY_SEPARATION_SPEED = 0.5;
 /** 打靶收敛判据：落点偏差落到场坪半径的这个比例即可收手。 */
 const SHOOTING_TOLERANCE = 0.2;
 /** 打靶迭代上限，防止病态参数下死循环。 */
@@ -876,10 +921,12 @@ function solveDescent(
     return noSuccess(
       '着陆点火后推力收不到重量以下，箭体被自己推离地面 —— '
       + '减少着陆点火台数，或降低发动机的最小节流',
-      true,
+      true, r.body.propellant,
     );
   }
-  if (r.reason === 'timeout') return noSuccess('下降段超时，未能抵达地面', true);
+  if (r.reason === 'timeout') {
+    return noSuccess('下降段超时，未能抵达地面', true, r.body.propellant);
+  }
   return finishLanding(r.body, r.t, input, g, events, track);
 }
 
@@ -932,7 +979,7 @@ function solveStage2Recovery(
   track: Track, events: MissionEvent[],
 ): { report: LandingReport; padEcef: Vec3 } {
   const stage = vehicle.stage2;
-  const coastForces = recoveryForces(stage, omega, stage.engineCount);
+  const coastForces = recoveryForces(stage, omega);
 
   // 在轨滑行拉开与荷载的距离
   let r = propagate(start, t0, {
@@ -1035,7 +1082,7 @@ export function solveMission(vehicle: Vehicle): MissionSolution {
     } else {
       // 不回收：让二级在轨滑行，保证时间轴上仍能看到它
       propagate(deploy.body, deploy.t, {
-        forces: recoveryForces(vehicle.stage2, omega, vehicle.stage2.engineCount),
+        forces: recoveryForces(vehicle.stage2, omega),
         control: coasting,
         stop: (b) => (altitudeOf(b.pos) <= 0 ? 'ground' : null),
         maxDuration: 2500,

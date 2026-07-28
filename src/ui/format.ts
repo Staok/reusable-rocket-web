@@ -49,3 +49,10 @@ export const byId = <T extends HTMLElement>(id: string): T => {
   if (!node) throw new Error(`缺少 DOM 节点 #${id}`);
   return node as T;
 };
+
+/**
+ * "可聚焦控件"的选择器 —— 弹窗的焦点循环与时间轴的键盘让位共用一份。
+ * 各写一份的话两处会慢慢分叉：漏掉 <select> 会让 Tab 从对话框里逃出去，
+ * 漏掉 <a> 会让空格键在链接上被时间轴抢走。
+ */
+export const FOCUSABLE = 'button, input, textarea, select, a[href], [tabindex]:not([tabindex="-1"])';

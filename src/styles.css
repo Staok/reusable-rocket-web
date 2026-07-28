@@ -231,9 +231,10 @@ main { padding-top: var(--topbar-h); }
 
 /* ── 版心与区块 ──────────────────────────────────────────────────────── */
 
-.page { max-width: 1180px; margin: 0 auto; padding: 0 clamp(20px, 5vw, 56px) 120px; }
-
-.page { counter-reset: block; }
+.page {
+  max-width: 1180px; margin: 0 auto; padding: 0 clamp(20px, 5vw, 56px) 120px;
+  counter-reset: block;
+}
 .block { padding: 64px 0; border-top: 1px solid var(--line); counter-increment: block; }
 .block:first-child { border-top: none; }
 .block-head { margin-bottom: 28px; }
@@ -263,7 +264,7 @@ main { padding-top: var(--topbar-h); }
 
 .block-steps { padding-top: 56px; }
 .steps {
-  list-style: none; display: grid; gap: 14px; counter-reset: step;
+  list-style: none; display: grid; gap: 14px;
   grid-template-columns: repeat(auto-fit, minmax(268px, 1fr));
 }
 .steps li {
@@ -436,7 +437,6 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
   font-size: 14px; padding: 2px 6px; border-radius: 6px; line-height: 1;
 }
 .reset-btn:hover { color: var(--ignite); background: var(--ignite-soft); }
-.reset-btn[hidden] { visibility: hidden; }
 
 /* ── 预检 ────────────────────────────────────────────────────────────── */
 

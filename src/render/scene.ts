@@ -14,7 +14,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 
-import { EARTH_RADIUS, G0 } from '../sim/constants';
+import { EARTH_RADIUS } from '../sim/constants';
 import { ecefFromLatLon, enuFrame } from '../sim/geo';
 import type { Vec3 } from '../sim/vec3';
 import { sampleActive, type BodyFrame, type MissionSolution, type Track } from '../sim/mission';
@@ -539,11 +539,8 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     if (plumeMesh) {
       // 尾焰长度要按**实际推力**画，而不是油门开度：上升段点 9 台、再入点 3 台、
       // 着陆只点 1 台，三者油门都可能是 1.0，但推力差着九倍。
-      // 帧里记的是过载，乘回质量就得到推力（accelG = 推力/质量/g₀）。
       const maxThrust = plumeMesh.userData.maxThrust as number;
-      const frac = maxThrust > 0
-        ? Math.min(1, (f.accelG * G0 * f.mass) / maxThrust)
-        : f.throttle;
+      const frac = maxThrust > 0 ? Math.min(1, f.thrust / maxThrust) : f.throttle;
       plumeMesh.visible = frac > 0.01;
       const scale = 0.35 + frac * 1.3;
       const radius = plumeMesh.userData.radius as number;
@@ -574,9 +571,9 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
       ?? pick('upper', sol!.upper) ?? pick('payload', sol!.payload);
 
     let chosen: { key: string; f: BodyFrame } | null;
-    if (target === 'booster') chosen = pick('booster', sol.booster) ?? primary();
-    else if (target === 'payload') chosen = pick('payload', sol.payload) ?? primary();
-    else if (target === 'stack') chosen = primary();
+    if (target === 'booster' || target === 'payload') {
+      chosen = pick(target, sol[target]) ?? primary();
+    } else if (target === 'stack') chosen = primary();
     else {
       // auto：一级进入回收航段后它才是主角，否则跟着上升的箭
       const booster = pick('booster', sol.booster);

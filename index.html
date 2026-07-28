@@ -16,7 +16,7 @@
     <span class="brand-mark">▲</span>
     <span class="brand-text">可回收火箭 <em>全程飞行模拟</em></span>
   </button>
-  <nav class="tabs" id="tabs">
+  <nav class="tabs">
     <button class="tab is-active" data-view="prep">准备</button>
     <button class="tab tab-launch" data-view="launch">发射！</button>
   </nav>
@@ -47,7 +47,7 @@
         <ul class="hero-facts">
           <li><b id="param-count">–</b><span>项可调参数</span></li>
           <li><b>1976</b><span>标准大气模型</span></li>
-          <li><b>&lt;1 s</b><span>解算完整弹道</span></li>
+          <li><b>0.2~2 s</b><span>解算完整弹道</span></li>
           <li><b>0</b><span>后端与账号</span></li>
         </ul>
         <div class="scroll-hint" aria-hidden="true"><span>向下滚动</span><i></i></div>
@@ -256,7 +256,7 @@
             <h3>诚实的简化</h3>
             <ul>
               <li><b>球体地球</b>，无扁率、无 J₂ 摄动；轨道要素是二体问题的解析解</li>
-              <li><b>无栅格舵气动操纵</b>。真实一级靠栅格舵做横向修正、几乎不耗推进剂；本模拟全部由发动机承担，因此回收预留需要 10%~19%（返场 17%~23%），而真实猎鹰 9 只需百分之几。<b>趋势对，绝对值偏保守。</b></li>
+              <li><b>无栅格舵气动操纵</b>。真实一级靠栅格舵做横向修正、几乎不耗推进剂；本模拟全部由发动机承担，因此回收预留需要 9%~19%（返场 17%~23%），而真实猎鹰 9 只需百分之几。<b>趋势对，绝对值偏保守。</b></li>
               <li><b>姿态是运动学的</b>，不解算转动惯量与控制力矩；无气动加热、无结构载荷上限</li>
               <li><b>预检是解析估算</b>，不是解算的复制品。判「红」一定不能飞；判「绿」仍以实际解算为准</li>
             </ul>

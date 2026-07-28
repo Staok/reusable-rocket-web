@@ -1,18 +1,14 @@
 /**
  * 制导律。
  *
- * 相对原 Python 版的三处根本性重写：
+ *  1. **上升**：标准重力转弯剖面 + 二级对远地点误差闭环定标关机 + 远地点圆化点火。
+ *     关机判据是轨道要素而非速度模长 —— 速度达标但方向朝天，只会画出一条极扁的
+ *     椭圆再砸回地面。
  *
- *  1. **上升**：原版把"距垂直 25°"当作 MECO 姿态，火箭到关机时几乎还竖着，
- *     水平速度严重不足；二级又只会抬头不会低头（俯仰角被 clip 到非负），
- *     结果一路烧到燃料耗尽、速度冲到 9.4 km/s 却仍不在圆轨道上。
- *     这里改为标准重力转弯剖面 + 远地点闭环定标关机 + 远地点圆化点火。
- *
- *  2. **着陆**：原版把"横向加速度矢量"与"垂直减速量"直接相加再归一化当作推力方向，
- *     远离目标时横向项量级压过垂直项十倍，箭体几乎横推、根本不减垂直速度 ——
- *     这就是它以 871 m/s 撞地的直接原因。
- *     这里改为标准悬停杀速律：能量法给出下降速度剖面，横向用临界阻尼 PD，
- *     再把合成推力矢量的倾角硬钳制在铅垂线附近。
+ *  2. **着陆**：悬停杀速律。能量法给出下降速度剖面（含制动前馈），横向用零脱靶量
+ *     ZEM/ZEV 制导，最后把合成推力矢量的倾角硬钳制在铅垂线附近，保证垂直减速权限
+ *     永远优先。横向与垂直直接相加再归一化是行不通的：远离目标时横向项量级会压过
+ *     垂直项十倍，箭体几乎横推、根本不减垂直速度。
  *
  *  3. 所有几何都在着陆场的局部 ENU 系里算，且相对速度扣掉着陆场随地球转动的牵连速度。
  */
@@ -169,6 +165,22 @@ export type LateralMode = 'full' | 'velocity';
 export const terminalDescentSpeed = (mass: number, stage: Stage, gLocal = G0): number =>
   Math.sqrt((2 * mass * gLocal) / (density(TERMINAL_REF_ALT) * RETRO_DRAG_CD * stage.dragArea));
 
+/** 净减速度的下限 [m/s²]：推力还不足以抵消重力时，剖面仍需一个正数才有意义。 */
+const MIN_BRAKING_ACCEL = 0.5;
+
+/**
+ * 制动段的净减速度 [m/s²] —— 着陆点火的推力扣掉重力之后还剩多少。
+ *
+ * 着陆制导、点火时机判据、发射前预检三处必须共用同一个定义。各写一份的话，
+ * 用户拖动直径、节流下限或着陆点火台数时，实际着陆行为会变而预检结论不变。
+ */
+export const brakingNetAccel = (
+  mass: number, stage: Stage, gLocal: number, altitude: number,
+): number => Math.max(
+  MIN_BRAKING_ACCEL,
+  (thrustAt(stage, altitude, stage.landingEngines) * BRAKING_THROTTLE) / mass - gLocal,
+);
+
 /**
  * 从终端速度刹停所需的落差 [m]：高于它点火没有意义，气动减速是免费的。
  *
@@ -184,8 +196,7 @@ export const terminalDescentSpeed = (mass: number, stage: Stage, gLocal = G0): n
  * 自然必须更早开始制动。这与 README 里「无栅格舵气动操纵」那条简化是同一件事。
  */
 export function aeroBrakingCeiling(body: BodyState, stage: Stage, gLocal: number): number {
-  const thrust = thrustAt(stage, TERMINAL_REF_ALT, stage.landingEngines) * BRAKING_THROTTLE;
-  const aNet = Math.max(0.5, thrust / body.mass - gLocal);
+  const aNet = brakingNetAccel(body.mass, stage, gLocal, TERMINAL_REF_ALT);
   const v = terminalDescentSpeed(body.mass, stage, gLocal);
   return ((v * v) / (2 * aNet)) * IGNITION_MARGIN + FLARE_ALT;
 }
@@ -221,13 +232,13 @@ export function landingControl(
   // 关键：命令加速度里必须含剖面本身要求的制动量 aNet（前馈）。
   // 只有反馈项 K·(v_profile − v) 时，一旦贴上剖面误差归零、命令退化为悬停，
   // 箭体就以恒定速度一路砸下去 —— 这正是原版"点火了却停不住"的数学根源。
-  const aNet = Math.max(0.5, maxAccel * BRAKING_THROTTLE - gLocal);
+  const aNet = brakingNetAccel(body.mass, stage, gLocal, alt);
 
   // —— 气动减速优先：太高就不点火 ——
   // 恒加速度剖面不知道大气的存在，在四十公里高、每秒一点四公里时它会喊"立刻全力制动"。
-  // 但箭体尾部朝前、栅格舵展开，穿过稠密大气后必然收敛到终端速度（两百多 m/s），
-  // 这段减速是免费的。只有当高度逼近"从终端速度刹停所需的距离"时点火才有意义 ——
-  // 这正是真实一级在五公里上下才点着陆发动机的原因。
+  // 但箭体尾部朝前，穿过稠密大气后必然收敛到终端速度（两百多 m/s），这段减速是免费的。
+  // 只有当高度逼近"从终端速度刹停所需的距离"时点火才有意义。
+  // 本模型的点火高度比真实猎鹰 9 高得多，原因见 aeroBrakingCeiling 的注释。
   if (alt > aeroBrakingCeiling(body, stage, gLocal)) {
     return { throttle: 0, dir: up };
   }

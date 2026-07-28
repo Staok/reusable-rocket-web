@@ -4,7 +4,7 @@ import {
   GROUP_LABELS, PARAM_SPECS, defaultParams, type ParamGroup, type Params,
 } from '../sim/params';
 import { modalRow, type Control, type ControlHost } from './controls';
-import { byId, el } from './format';
+import { FOCUSABLE, byId, el } from './format';
 
 export interface ParamModal {
   open(): void;
@@ -49,19 +49,17 @@ export function createModal(host: ControlHost, onApplyAll: (p: Params) => void):
     // 「复制分享链接」和「发射！」上 —— 用户在对话框里连按两下 Tab 再回车，
     // 就会在旧解算结果上启动回放，而弹窗还盖在上面。
     if (e.key !== 'Tab') return;
-    const focusable = Array.from(backdrop.querySelectorAll<HTMLElement>(
-      'button, input, [tabindex]:not([tabindex="-1"])',
-    )).filter((n) => n.offsetParent !== null);
+    const focusable = Array.from(backdrop.querySelectorAll<HTMLElement>(FOCUSABLE))
+      .filter((n) => n.offsetParent !== null);
     if (focusable.length === 0) return;
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
     const active = document.activeElement as HTMLElement | null;
-    if (!e.shiftKey && (active === last || !backdrop.contains(active))) {
+    // 走到哪一端就绕回另一端；焦点跑到对话框外面也一并拉回来
+    const edge = e.shiftKey ? first : last;
+    if (active === edge || !backdrop.contains(active)) {
       e.preventDefault();
-      first.focus();
-    } else if (e.shiftKey && (active === first || !backdrop.contains(active))) {
-      e.preventDefault();
-      last.focus();
+      (e.shiftKey ? last : first).focus();
     }
   });
 

@@ -57,7 +57,8 @@ export interface ChartPanel {
   resize(): void;
 }
 
-export function createCharts(): ChartPanel {
+/** onToggle 在面板展开且缓存重建完成后触发，供调用方补一次重绘。 */
+export function createCharts(onToggle?: () => void): ChartPanel {
   const root = byId('charts');
   const toggleBtn = byId<HTMLButtonElement>('charts-toggle');
 
@@ -83,10 +84,15 @@ export function createCharts(): ChartPanel {
   let ranges: Array<[number, number]> = [];
   let duration = 0;
 
+  // 面板自己拥有这个按钮：重建缓存必须先于外部的重绘发生，
+  // 让调用方另挂一个监听器就把这个顺序悄悄押在了注册次序上。
   toggleBtn.addEventListener('click', () => {
     root.classList.toggle('is-on');
     toggleBtn.classList.toggle('is-on');
-    if (root.classList.contains('is-on')) rebuildCaches();
+    if (root.classList.contains('is-on')) {
+      rebuildCaches();
+      onToggle?.();
+    }
   });
 
   function load(sol: MissionSolution) {

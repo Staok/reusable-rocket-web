@@ -36,24 +36,23 @@ function makeRange(spec: ParamSpec, value: number): HTMLInputElement {
 function makeSwitch(spec: ParamSpec, value: number, onChange: (v: number) => void) {
   // 用带 role="switch" 的按钮而不是纯 <label>：后者不可聚焦、不响应键盘，
   // 「回收二级」「地球自转」这两个参数会对只用键盘的人完全不可达。
-  const wrap = el('button', `switch${value >= 0.5 ? ' is-on' : ''}`);
+  const wrap = el('button', 'switch');
   wrap.type = 'button';
   wrap.setAttribute('role', 'switch');
-  wrap.setAttribute('aria-checked', String(value >= 0.5));
   wrap.setAttribute('aria-label', spec.label);
-  wrap.append(el('span', 'switch-track'), el('span', 'switch-text', formatParam(spec.key, value)));
+  wrap.append(el('span', 'switch-track'), el('span', 'switch-text'));
   wrap.addEventListener('click', () => {
     onChange(wrap.classList.contains('is-on') ? 0 : 1);
   });
-  return {
-    node: wrap,
-    sync(v: number) {
-      const on = v >= 0.5;
-      wrap.classList.toggle('is-on', on);
-      wrap.setAttribute('aria-checked', String(on));
-      wrap.lastElementChild!.textContent = formatParam(spec.key, v);
-    },
+  // 初始状态也走 sync：样式类、aria-checked、文字三者只有一个写入点，永远不会互相矛盾
+  const sync = (v: number) => {
+    const on = v >= 0.5;
+    wrap.classList.toggle('is-on', on);
+    wrap.setAttribute('aria-checked', String(on));
+    wrap.lastElementChild!.textContent = formatParam(spec.key, v);
   };
+  sync(value);
+  return { node: wrap, sync };
 }
 
 function makeSegment(spec: ParamSpec, value: number, onChange: (v: number) => void) {
@@ -186,9 +185,12 @@ export function modalRow(key: ParamKey, host: ControlHost): Control {
   const input = makeInput(spec, host, { withNumberBox: true });
   const ctl = el('div', 'mrow-ctl');
   ctl.append(...input.nodes);
-  row.append(head, ctl, el('p', 'mrow-hint', spec.hint));
   // 默认值从哪来 —— 直接摆在参数旁边，而不是藏在文档里
-  if (spec.source) row.appendChild(el('p', 'mrow-source', spec.source));
+  row.append(
+    head, ctl,
+    el('p', 'mrow-hint', spec.hint),
+    el('p', 'mrow-source', spec.source),
+  );
 
   return {
     node: row,

@@ -37,8 +37,11 @@ export interface ParamSpec {
   /** 显示小数位 */
   digits: number;
   hint: string;
-  /** 默认值的出处，显示在全参数弹窗里 —— 让每个数字都可追溯 */
-  source?: string;
+  /**
+   * 默认值的出处，显示在全参数弹窗里 —— 让每个数字都可追溯。
+   * 必填：`as const satisfies` 会把这条规矩钉在类型上，加新参数时忘不掉。
+   */
+  source: string;
   kind?: 'number' | 'toggle' | 'choice';
   options?: ChoiceOption[];
 }
@@ -113,7 +116,7 @@ const SPECS = [
   {
     key: 's1RecoveryPropellant', label: '回收推进剂预留', unit: '%', min: 3, max: 40, step: 1,
     def: 15, group: 'stage1', primary: true, digits: 0,
-    hint: '上升前就锁定的返场推进剂，一级燃料降到这条线即关机分离。太少回不来；太多则箭体在着陆时依然过重，单台发动机推不住 —— 两头都是失败，中间才是解。本模型下海上平台约 10~19%，返回发射场因为要掉头反推，需要 17~23%。',
+    hint: '上升前就锁定的返场推进剂，一级燃料降到这条线即关机分离。太少回不来；太多则箭体在着陆时依然过重，单台发动机推不住 —— 两头都是失败，中间才是解。本模型下海上平台约 9~19%，返回发射场因为要掉头反推，需要 17~23%。',
     source: '[模型] 本模拟不建模栅格舵气动操纵，横向修正全部由发动机承担，因此预留比例明显高于真实猎鹰 9。趋势正确，绝对值偏保守。',
   },
   {

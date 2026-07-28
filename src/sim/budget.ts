@@ -11,7 +11,7 @@
 
 import { EARTH_ANGULAR_VELOCITY, EARTH_RADIUS, G0 } from './constants';
 import { circularVelocity } from './geo';
-import { BRAKING_THROTTLE, terminalDescentSpeed } from './guidance';
+import { brakingNetAccel, terminalDescentSpeed } from './guidance';
 import { isRTLS, thrustAt, type Vehicle } from './vehicle';
 
 /** 触地时刻箭体仍带着多少比例的回收推进剂 —— 用于估算着陆推重比与终端速度。 */
@@ -144,9 +144,7 @@ export function computeBudget(v: Vehicle): Budget {
   // 终端速度与制动油门都直接取制导层的定义，预检才会跟着直径、阻力系数一起变；
   // 若在这里另写一份常量，用户拖动 s1Diameter 会改变实际着陆却不改变预检结论。
   const landingMass = s1.dryMass + s1.propellantRecovery * LANDING_MASS_FRACTION;
-  const landingNetAccel = Math.max(
-    0.5, (BRAKING_THROTTLE * thrustAt(s1, 0, s1.landingEngines)) / landingMass - G0,
-  );
+  const landingNetAccel = brakingNetAccel(landingMass, s1, G0, 0);
   const landing = terminalDescentSpeed(landingMass, s1) * (1 + G0 / landingNetAccel);
 
   const recoveryRequired = boostback + reentry + landing;

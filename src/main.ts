@@ -46,7 +46,9 @@ function applyAll(next: Params) {
 
 const prep = createPrepView(host);
 const modal = createModal(host, applyAll);
-const charts = createCharts();
+// 打开遥测面板时曲线只画进离屏缓存，贴到可见画布是 update() 干的活；
+// 暂停时 update 不跑，于是四张图会一直空着，直到用户去拖一下时间轴。
+const charts = createCharts(() => replayCurrentTime());
 const timeline = createTimeline();
 const hud = createHud();
 
@@ -231,9 +233,6 @@ function frame(now: number) {
 
 timeline.onSeek(applyTime);
 window.addEventListener('resize', () => scene?.resize());
-// 打开遥测面板时曲线只画进离屏缓存，贴到可见画布是 update() 干的活；
-// 暂停时 update 不跑，于是四张图会一直空着，直到用户去拖一下时间轴。
-byId('charts-toggle').addEventListener('click', replayCurrentTime);
 
 // ── 提示条 ──────────────────────────────────────────────────────────────
 

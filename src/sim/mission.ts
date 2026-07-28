@@ -277,26 +277,23 @@ function propagate(start: BodyState, t0: number, opt: PropagateOptions): Propaga
     const alt = altitudeOf(b.pos);
     const cmd = opt.control(b, t);
     const dt = Math.min(stepSize(alt, cmd.throttle > 0), end - t);
-    /** 按给定步长走一步（油门先缩到"刚好烧完剩余推进剂"）。 */
-    const advance = (h: number): BodyState => rk4Step(
-      b,
-      opt.forces,
-      cmd.throttle > 0
-        ? { throttle: throttleForBurn(b, opt.forces, cmd.throttle, h), dir: cmd.dir }
-        : cmd,
-      h,
-    );
+    /** 这一步实际执行的指令：油门先缩到"刚好烧完剩余推进剂"。 */
+    const controlFor = (h: number): Control => (cmd.throttle > 0
+      ? { throttle: throttleForBurn(b, opt.forces, cmd.throttle, h), dir: cmd.dir }
+      : cmd);
+    const advance = (h: number): BodyState => rk4Step(b, opt.forces, controlFor(h), h);
 
+    // 记录的是实际执行的油门而非制导的原始指令 —— 帧里的过载由它算出，
+    // 在"这一步刚好烧干"的那一帧上两者会差出好几倍。
     if (opt.track && t >= nextRecord - 1e-9) {
-      record(opt.track, t, b, cmd, opt.forces);
+      record(opt.track, t, b, controlFor(dt), opt.forces);
       nextRecord = t + recordInterval(alt);
     }
 
-    let next = advance(dt);
-    const reason = opt.stop(next, t + dt);
-    if (reason) {
-      // 二分出刚好触发条件的那一刻。hi 一侧始终满足条件，因此返回的状态必然是
-      // 一个真实的越界点，只是把越界量压到了容差以内。
+    const next = advance(dt);
+    if (opt.stop(next, t + dt)) {
+      // 二分出刚好触发条件的那一刻。循环不变式：lo 侧不满足条件（h=0 就是本步起点，
+      // 上一轮已确认它不满足），hi 侧满足；因此收敛后的 hi 必然是一个真实的越界点。
       let lo = 0;
       let hi = dt;
       while (hi - lo > STOP_REFINE_TOLERANCE) {
@@ -306,7 +303,11 @@ function propagate(start: BodyState, t0: number, opt: PropagateOptions): Propaga
       }
       b = advance(hi);
       t += hi;
-      return finish(reason);
+      // 理由必须取自**细化后**的状态。整步末尾可能同时满足多个条件而由靠前的那条
+      // 胜出，细化到更早的时刻后胜出的往往是另一条 —— 比如二级同时越过远地点目标
+      // 与抛罩高度时，若沿用整步的理由，就会带着一个尚未到达远地点的状态宣称
+      // "远地点已定标"，整流罩也永远抛不掉。
+      return finish(opt.stop(b, t) ?? 'refined');
     }
 
     b = next;

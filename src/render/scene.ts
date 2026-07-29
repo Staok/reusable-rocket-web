@@ -446,10 +446,110 @@ const CLOUD_FADE_BOTTOM = CLOUD_ALT * 1.15;
 const FLATTEN_INNER = 0.05;
 const FLATTEN_OUTER = 0.11;
 
+/** 设施附近平滑压海后的地形高度。输入是单位方向，几何位移与贴图烘焙共用。 */
+function flattenedHeight(nx: number, ny: number, nz: number, flatDirs: Vec3[]): number {
+  let h = terrainHeight(nx, ny, nz);
+  for (const d of flatDirs) {
+    const angle = Math.acos(Math.min(1, Math.max(-1, nx * d[0] + ny * d[1] + nz * d[2])));
+    if (angle >= FLATTEN_OUTER) continue;
+    const w = angle <= FLATTEN_INNER ? 1
+      : 1 - (angle - FLATTEN_INNER) / (FLATTEN_OUTER - FLATTEN_INNER);
+    h = h * (1 - w) + Math.min(h, -0.06) * w;
+  }
+  return h;
+}
+
 /**
- * 地形球体：按方向算高度场，海面压平到基准半径，陆地抬起来并按高度着色。
- * 从轨道上能看见大陆与海岸线，从高空能看见山脉的走向。
- *
+ * 地表贴图的分辨率：赤道约 26 km/像素，比顶点着色（256 段 ≈ 156 km/顶点）
+ * 细一个量级，海岸线不再是模糊色块；每像素再叠一点亮度颗粒去掉塑料感。
+ */
+const TEX_W = 1536;
+const TEX_H = 768;
+
+/** 一个贴图像素：等距柱状 (u,v) → 球面方向（与 SphereGeometry 参数化一致）。 */
+function bakeTerrainPixel(u: number, v: number, flatDirs: Vec3[], out: THREE.Color): void {
+  const phi = u * Math.PI * 2;
+  const theta = v * Math.PI;
+  const st = Math.sin(theta);
+  const nx = -Math.cos(phi) * st;
+  const ny = Math.cos(theta);
+  const nz = Math.sin(phi) * st;
+  const h = flattenedHeight(nx, ny, nz, flatDirs);
+  terrainColor(h, out);
+  // 极地冰盖：纬度 55° 往上向雪色过渡（自转轴是世界 Z），深海留蓝
+  const sinLat = Math.abs(nz);
+  if (sinLat > 0.82 && h > -0.18) {
+    out.lerp(SNOW, Math.min(1, (sinLat - 0.82) / 0.14) * 0.85);
+  }
+}
+
+/** 无压平的基础地表图。内容确定，烘一次全程共用。 */
+let baseTerrain: HTMLCanvasElement | null = null;
+function bakeBaseTerrain(): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = TEX_W;
+  canvas.height = TEX_H;
+  const ctx = canvas.getContext('2d')!;
+  const img = ctx.createImageData(TEX_W, TEX_H);
+  const c = new THREE.Color();
+  const rnd = seededRandom(11);
+  for (let py = 0; py < TEX_H; py++) {
+    const v = (py + 0.5) / TEX_H;
+    for (let px = 0; px < TEX_W; px++) {
+      bakeTerrainPixel((px + 0.5) / TEX_W, v, [], c);
+      const grain = 0.93 + rnd() * 0.14;
+      const i = (py * TEX_W + px) * 4;
+      img.data[i] = Math.min(255, c.r * grain * 255);
+      img.data[i + 1] = Math.min(255, c.g * grain * 255);
+      img.data[i + 2] = Math.min(255, c.b * grain * 255);
+      img.data[i + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+
+/** 本次构型的地表贴图：基础图 + 设施周围的压平区域局部重烘。 */
+function terrainTexture(flatDirs: Vec3[]): THREE.CanvasTexture {
+  baseTerrain ??= bakeBaseTerrain();
+  const canvas = document.createElement('canvas');
+  canvas.width = TEX_W;
+  canvas.height = TEX_H;
+  const ctx = canvas.getContext('2d')!;
+  ctx.drawImage(baseTerrain, 0, 0);
+  const c = new THREE.Color();
+  const rnd = seededRandom(12);
+  for (const d of flatDirs) {
+    // 方向 → 贴图坐标（SphereGeometry 参数化的反解），圈出重烘的包围盒
+    const theta = Math.acos(Math.min(1, Math.max(-1, d[1])));
+    let phi = Math.atan2(d[2], -d[0]);
+    if (phi < 0) phi += Math.PI * 2;
+    const cx = (phi / (Math.PI * 2)) * TEX_W;
+    const cy = (theta / Math.PI) * TEX_H;
+    const rv = (FLATTEN_OUTER / Math.PI) * TEX_H * 1.2;
+    const ru = rv / Math.max(0.2, Math.sin(theta));
+    const y0 = Math.max(0, Math.floor(cy - rv));
+    const y1 = Math.min(TEX_H - 1, Math.ceil(cy + rv));
+    const box = ctx.getImageData(0, y0, TEX_W, y1 - y0 + 1);
+    for (let py = y0; py <= y1; py++) {
+      const v = (py + 0.5) / TEX_H;
+      for (let dx = -ru; dx <= ru; dx++) {
+        const px = ((Math.round(cx + dx) % TEX_W) + TEX_W) % TEX_W;
+        bakeTerrainPixel((px + 0.5) / TEX_W, v, flatDirs, c);
+        const grain = 0.93 + rnd() * 0.14;
+        const i = ((py - y0) * TEX_W + px) * 4;
+        box.data[i] = Math.min(255, c.r * grain * 255);
+        box.data[i + 1] = Math.min(255, c.g * grain * 255);
+        box.data[i + 2] = Math.min(255, c.b * grain * 255);
+      }
+    }
+    ctx.putImageData(box, 0, y0);
+  }
+  return new THREE.CanvasTexture(canvas);
+}
+
+/**
+ * 地形球体：贴图上色（见 terrainTexture），几何只负责把陆地抬起来。
  * flattenAt：这些地固点周围数百公里的地形被平滑压成海面 —— 视觉抬升高达
  * 二十多公里，程序化地形若恰好在着陆场长了一座山，下降的一级会穿山而过。
  * 位置随构型变化，因此地形每次发射重建（33k 顶点一次循环，几十毫秒）。
@@ -458,41 +558,23 @@ function buildTerrain(flattenAt: Vec3[]): THREE.Mesh {
   const flatDirs = flattenAt.map((p) => normalize(p));
   const globe = new THREE.SphereGeometry(EARTH_RADIUS, EARTH_SEGMENTS, EARTH_SEGMENTS / 2);
   const pos = globe.attributes.position as THREE.BufferAttribute;
-  const colors = new Float32Array(pos.count * 3);
-  const c = new THREE.Color();
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
     const y = pos.getY(i);
     const z = pos.getZ(i);
     const len = Math.hypot(x, y, z) || 1;
-    let h = terrainHeight(x / len, y / len, z / len);
-    for (const d of flatDirs) {
-      const angle = Math.acos(Math.min(1,
-        Math.max(-1, (x * d[0] + y * d[1] + z * d[2]) / len)));
-      if (angle >= FLATTEN_OUTER) continue;
-      const w = angle <= FLATTEN_INNER ? 1
-        : 1 - (angle - FLATTEN_INNER) / (FLATTEN_OUTER - FLATTEN_INNER);
-      h = h * (1 - w) + Math.min(h, -0.06) * w;
-    }
-    terrainColor(h, c);
-    // 极地冰盖：纬度 55° 往上向雪色过渡（自转轴是 Z），浅海冻成冰架、深海留蓝
-    const sinLat = Math.abs(z / len);
-    if (sinLat > 0.82 && h > -0.18) {
-      c.lerp(SNOW, Math.min(1, (sinLat - 0.82) / 0.14) * 0.85);
-    }
-    colors[i * 3] = c.r;
-    colors[i * 3 + 1] = c.g;
-    colors[i * 3 + 2] = c.b;
+    const h = flattenedHeight(x / len, y / len, z / len, flatDirs);
     if (h > 0) {
       const lift = 1 + (h * TERRAIN_RELIEF) / EARTH_RADIUS;
       pos.setXYZ(i, x * lift, y * lift, z * lift);
     }
   }
-  globe.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   globe.computeVertexNormals();
   return new THREE.Mesh(
     globe,
-    new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, metalness: 0.04 }),
+    new THREE.MeshStandardMaterial({
+      map: terrainTexture(flatDirs), roughness: 0.95, metalness: 0.04,
+    }),
   );
 }
 
@@ -707,9 +789,9 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
   const controls = new OrbitControls(camera, canvas);
   controls.enableDamping = true;
   controls.dampingFactor = 0.08;
-  // 取负号让拖动"抓住场景"：往右拖，画面里的东西就往右转 ——
-  // 地图与触屏应用的直觉，而不是 OrbitControls 默认的"相机跟手"。
-  controls.rotateSpeed = -0.55;
+  // 正速度 = 拖动"抓住场景"：往左拖画面往左转，往上拖视线往上抬。
+  // （早先为补偿极轴错位取过负号，syncOrbitAxis 修正轴之后负号就是纯反向。）
+  controls.rotateSpeed = 0.55;
   controls.zoomSpeed = 1.1;
   controls.enablePan = false;
 
@@ -743,7 +825,9 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     if (terrainMesh) {
       world.remove(terrainMesh);
       terrainMesh.geometry.dispose();
-      (terrainMesh.material as THREE.Material).dispose();
+      const mat = terrainMesh.material as THREE.MeshStandardMaterial;
+      mat.map?.dispose();
+      mat.dispose();
     }
     terrainMesh = buildTerrain(sites);
     world.add(terrainMesh);
@@ -991,7 +1075,8 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     mesh.visible = s !== null;
     if (spriteMarker) spriteMarker.visible = s !== null;
     if (!s) {
-      // 消失（含倒带）后再出现按首现处理
+      // 消失（含倒带）后再出现按首现处理。everPosed 不清 —— mesh 上
+      // 留着消失前的姿态，分离后新出现的那截还要从它这里继承。
       mesh.userData.hadPose = false;
       return;
     }
@@ -1001,14 +1086,17 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     mesh.userData.heldTf = s.held ? s.tf : undefined;
 
     // 首现：能继承前驱姿态就从那里转过来，否则直接摆到位。
+    // 注意分离那一帧 stack 先被处理、hadPose 已清 —— 判断继承要用
+    // everPosed（曾经摆过、四元数仍在），否则一级会瞬间翻成逆航向出现。
     // 停帧 snap 与最后活跃帧连续，不产生跳变。
     let alpha = s.held ? 1 : o.alpha;
     if (!mesh.userData.hadPose) {
-      if (!s.held && o.inheritFrom?.userData.hadPose) {
+      if (!s.held && o.inheritFrom?.userData.everPosed) {
         mesh.quaternion.copy(o.inheritFrom.quaternion);
       } else alpha = 1;
       mesh.userData.hadPose = true;
     }
+    mesh.userData.everPosed = true;
 
     const p = toWorld(s.f.pos, s.tf);
     mesh.position.set(p[0], p[1], p[2]);

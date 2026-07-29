@@ -889,7 +889,7 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
 }
 
 .tl-svg {
-  flex: 1; display: block; min-width: 0; height: clamp(72px, 9vw, 96px);
+  flex: 1; display: block; min-width: 0; height: clamp(80px, 10vw, 108px);
   cursor: pointer; touch-action: none; overflow: visible;
 }
 .tl-svg:focus-visible { outline: 2px solid rgba(255, 255, 255, 0.5); outline-offset: 4px; }
@@ -899,9 +899,13 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
 .tl-arc-fill {
   fill: none; stroke: rgba(255, 255, 255, 0.82); stroke-width: 2.5; stroke-linecap: round;
 }
-.tl-arc-head {
-  fill: #fff; stroke: rgba(255, 255, 255, 0.28); stroke-width: 4; pointer-events: none;
+/* 播放头：工字梁形，竖线定位精准；命中圆放大手指可拖的范围 */
+.tl-arc-head line {
+  stroke: #fff; stroke-width: 2.5; stroke-linecap: round;
+  filter: drop-shadow(0 0 3px rgba(255, 255, 255, 0.45));
 }
+.tl-head-hit { fill: transparent; cursor: grab; }
+.tl-head-hit:active { cursor: grabbing; }
 .tl-ev {
   fill: rgba(255, 255, 255, 0.32); cursor: pointer; transition: fill 0.15s ease;
 }
@@ -974,7 +978,7 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
   .tl-time { min-width: 92px; font-size: 12.5px; }
   /* 窄屏上时间轴会把三维画面挤掉三成，这里全面收紧 */
   .timeline { padding: 10px 12px 10px; }
-  .tl-svg { height: 72px; }
+  .tl-svg { height: 78px; }
   .tl-bar { gap: 8px; }
   .tl-btn { width: 32px; height: 32px; font-size: 12px; }
   .tl-phase { order: 9; width: 100%; font-size: 12px; margin-top: -2px; }

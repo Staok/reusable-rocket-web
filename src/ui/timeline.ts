@@ -139,7 +139,15 @@ export function createTimeline(): Timeline {
   arcFill.setAttribute('stroke-dasharray', '0 1');
   const arcPath = svgEl('path', { d, fill: 'none', stroke: 'none' });
   const markerLayer = svgEl('g');
-  const head = svgEl('circle', { r: 6, class: 'tl-arc-head', cx: ARC.x0, cy: ARC.y });
+  // 播放头：工字梁（文本光标那种形状）—— 一根竖线读得出精确位置，
+  // 外面罩一个透明大圆把可拖的命中区放大到手指尺寸
+  const head = svgEl('g', { class: 'tl-arc-head' });
+  head.append(
+    svgEl('circle', { r: 17, class: 'tl-head-hit' }),
+    svgEl('line', { x1: 0, y1: -11, x2: 0, y2: 11 }),
+    svgEl('line', { x1: -4.5, y1: -11, x2: 4.5, y2: -11 }),
+    svgEl('line', { x1: -4.5, y1: 11, x2: 4.5, y2: 11 }),
+  );
   svg.append(arcFill, arcPath, markerLayer, head);
 
   row.append(panelS1.node, svg, panelS2.node);
@@ -290,8 +298,7 @@ export function createTimeline(): Timeline {
     const frac = timeToFrac(time);
     arcFill.setAttribute('stroke-dasharray', `${frac} 1`);
     const p = arcPath.getPointAtLength(frac * arcLength);
-    head.setAttribute('cx', String(p.x));
-    head.setAttribute('cy', String(p.y));
+    head.setAttribute('transform', `translate(${p.x} ${p.y})`);
 
     timeLabel.replaceChildren(
       el('b', undefined, missionTime(time)),

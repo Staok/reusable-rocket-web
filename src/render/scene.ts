@@ -24,7 +24,9 @@ import { normalize, rotateZ, type Vec3 } from '../sim/vec3';
 import {
   sampleActive, sampleHeld, type BodyFrame, type MissionSolution, type Track,
 } from '../sim/mission';
-import { PAYLOAD_DRAG_AREA, engineOffsets, thrustAt, type Vehicle } from '../sim/vehicle';
+import {
+  PAYLOAD_DRAG_AREA, engineOffsets, isRTLS, thrustAt, type Vehicle,
+} from '../sim/vehicle';
 
 // 冷灰的科技感配色。大块的橙与蓝会压过画面本身，也不够严肃 ——
 // 标记点与场坪只用不同明度的灰白，靠亮度而不是色相区分。
@@ -403,7 +405,7 @@ function buildClouds(): THREE.Mesh {
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, 512, 256);
   const rnd = seededRandom(3);
-  for (let i = 0; i < 130; i++) {
+  for (let i = 0; i < 88; i++) {
     // 中纬度多云、两极少云的粗略分布；每团云由一串软圆斑连成
     const y = 128 + (rnd() + rnd() - 1) * 92;
     let x = rnd() * 512;
@@ -422,6 +424,8 @@ function buildClouds(): THREE.Mesh {
   }
   // Lambert 而非 Standard：整个地球盘面每帧要为这层壳多混合一遍，
   // 平白的白云用不上 PBR；分段 64×32 —— 云只在远景可见，轮廓全靠贴图。
+  // 单面即可：着陆下降穿过云层时由 update() 按相机高度把它淡出，
+  // 不淡出的话穿越那一帧整片云会瞬间消失（双面更糟 —— 云底背光是黑的）。
   const mesh = new THREE.Mesh(
     new THREE.SphereGeometry(EARTH_RADIUS * 1.005, 64, 32),
     new THREE.MeshLambertMaterial({
@@ -433,27 +437,48 @@ function buildClouds(): THREE.Mesh {
   return mesh;
 }
 
-function buildEarth(): THREE.Group {
-  const group = new THREE.Group();
+/** 云层高度 [m]（半径 1.005·R）与淡出区间：机位降到云下前云已平滑隐去。 */
+const CLOUD_ALT = EARTH_RADIUS * 0.005;
+const CLOUD_FADE_TOP = CLOUD_ALT * 2.2;
+const CLOUD_FADE_BOTTOM = CLOUD_ALT * 1.15;
 
-  // 地形：按方向算高度场，海面压平到基准半径，陆地抬起来并按高度着色。
-  // 于是从轨道上能看见大陆与海岸线，从高空能看见山脉的走向。
+/** 任务设施（发射场 / 着陆场）周围把地形压成海的角半径 [rad]，外侧再渐变恢复。 */
+const FLATTEN_INNER = 0.05;
+const FLATTEN_OUTER = 0.11;
+
+/**
+ * 地形球体：按方向算高度场，海面压平到基准半径，陆地抬起来并按高度着色。
+ * 从轨道上能看见大陆与海岸线，从高空能看见山脉的走向。
+ *
+ * flattenAt：这些地固点周围数百公里的地形被平滑压成海面 —— 视觉抬升高达
+ * 二十多公里，程序化地形若恰好在着陆场长了一座山，下降的一级会穿山而过。
+ * 位置随构型变化，因此地形每次发射重建（33k 顶点一次循环，几十毫秒）。
+ */
+function buildTerrain(flattenAt: Vec3[]): THREE.Mesh {
+  const flatDirs = flattenAt.map((p) => normalize(p));
   const globe = new THREE.SphereGeometry(EARTH_RADIUS, EARTH_SEGMENTS, EARTH_SEGMENTS / 2);
   const pos = globe.attributes.position as THREE.BufferAttribute;
   const colors = new Float32Array(pos.count * 3);
   const c = new THREE.Color();
-  const snow = new THREE.Color(0.72, 0.74, 0.76);
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
     const y = pos.getY(i);
     const z = pos.getZ(i);
     const len = Math.hypot(x, y, z) || 1;
-    const h = terrainHeight(x / len, y / len, z / len);
+    let h = terrainHeight(x / len, y / len, z / len);
+    for (const d of flatDirs) {
+      const angle = Math.acos(Math.min(1,
+        Math.max(-1, (x * d[0] + y * d[1] + z * d[2]) / len)));
+      if (angle >= FLATTEN_OUTER) continue;
+      const w = angle <= FLATTEN_INNER ? 1
+        : 1 - (angle - FLATTEN_INNER) / (FLATTEN_OUTER - FLATTEN_INNER);
+      h = h * (1 - w) + Math.min(h, -0.06) * w;
+    }
     terrainColor(h, c);
     // 极地冰盖：纬度 55° 往上向雪色过渡（自转轴是 Z），浅海冻成冰架、深海留蓝
     const sinLat = Math.abs(z / len);
     if (sinLat > 0.82 && h > -0.18) {
-      c.lerp(snow, Math.min(1, (sinLat - 0.82) / 0.14) * 0.85);
+      c.lerp(SNOW, Math.min(1, (sinLat - 0.82) / 0.14) * 0.85);
     }
     colors[i * 3] = c.r;
     colors[i * 3 + 1] = c.g;
@@ -465,10 +490,14 @@ function buildEarth(): THREE.Group {
   }
   globe.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   globe.computeVertexNormals();
-  group.add(new THREE.Mesh(
+  return new THREE.Mesh(
     globe,
     new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, metalness: 0.04 }),
-  ));
+  );
+}
+
+function buildEarth(): THREE.Group {
+  const group = new THREE.Group();
 
   // 经纬网：程序化生成，零下载量，也比贴图更有工程图的味道。
   // 纬线与经线的差别只是"参数 u 怎么映射到经纬度"，用一个折线生成器统一。
@@ -499,7 +528,9 @@ function buildEarth(): THREE.Group {
   );
   group.add(grid);
 
-  group.add(buildClouds());
+  const clouds = buildClouds();
+  clouds.name = 'clouds';
+  group.add(clouds);
 
   // 大气辉光：菲涅耳边缘发光，背面渲染
   const glow = new THREE.Mesh(
@@ -664,6 +695,8 @@ function buildTrail(
 export function createScene(canvas: HTMLCanvasElement): SceneView {
   const renderer = new THREE.WebGLRenderer({
     canvas, antialias: true, logarithmicDepthBuffer: true,
+    // ?e2e 自测要在渲染后读回画面自检；正常访问不保留缓冲，不付这份代价
+    preserveDrawingBuffer: new URLSearchParams(location.search).has('e2e'),
   });
   renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
   renderer.setClearColor(0x010206, 1);
@@ -699,8 +732,22 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
 
   /** 地固系：地球、场坪、飞行体、轨迹全在这里，彼此的相对位置就是眼睛看到的。 */
   const world = new THREE.Group();
-  world.add(buildEarth());
+  const earth = buildEarth();
+  world.add(earth);
   scene.add(world);
+  const cloudMesh = earth.getObjectByName('clouds') as THREE.Mesh;
+
+  /** 地形随构型重建（设施周围压平），自己管理生命周期，不进 clearScene */
+  let terrainMesh: THREE.Mesh | null = null;
+  function rebuildTerrain(sites: Vec3[]) {
+    if (terrainMesh) {
+      world.remove(terrainMesh);
+      terrainMesh.geometry.dispose();
+      (terrainMesh.material as THREE.Material).dispose();
+    }
+    terrainMesh = buildTerrain(sites);
+    world.add(terrainMesh);
+  }
 
   let sol: MissionSolution | null = null;
   let target: CameraTarget = 'booster';
@@ -788,6 +835,11 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     lastMissionT = NaN;
     const v = next.vehicle;
 
+    rebuildTerrain([
+      next.launchSiteEcef, next.padS1Ecef,
+      ...(next.padS2Ecef ? [next.padS2Ecef] : []),
+    ]);
+
     // 太阳按发射场摆成"当地上午"：偏东、仰角约 40°。
     // 拍脑袋的固定方向会让发射场落在夜面 —— 整颗地球在画面里就是一团黑，
     // 拉远后看起来像"地面消失了"。放在上午是因为天空随任务推进往西转
@@ -802,20 +854,24 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
       hemi.position.copy(toVec(up));
     }
 
-    // 地面设施。补片是海是陆跟着脚下的程序化地形走；
+    // 地面设施。补片是海是陆由**任务语义**定：发射场建在陆地上，
+    // 海上平台（ASDS）的着陆场当然在海上 —— 程序化地形只是背景，不裁决属地。
     // 落在已有补片覆盖范围内的场坪不再重复铺 —— 返场时两场只隔几百米。
     const apronCenters: Vec3[] = [];
-    const padAt = (site: Vec3, radius: number, color: number) => {
+    const padAt = (site: Vec3, radius: number, color: number, ground: 'land' | 'ocean') => {
       const covered = apronCenters.some((c) =>
         Math.hypot(c[0] - site[0], c[1] - site[1], c[2] - site[2]) < GROUND_APRON_RADIUS * 0.6);
       if (!covered) apronCenters.push(site);
-      const apron = covered ? 'none' : isOceanAt(site) ? 'ocean' : 'land';
-      const pad = track(buildPad(radius, color, apron), world);
+      const pad = track(buildPad(radius, color, covered ? 'none' : ground), world);
       placeOnSurface(pad, site);
     };
-    padAt(next.launchSiteEcef, LAUNCH_COMPLEX_RADIUS, 0x9aa6b8);
-    padAt(next.padS1Ecef, v.guidance.padRadius, COLOR_BOOSTER);
-    if (next.padS2Ecef) padAt(next.padS2Ecef, v.guidance.padRadius, COLOR_VEHICLE);
+    padAt(next.launchSiteEcef, LAUNCH_COMPLEX_RADIUS, 0x9aa6b8, 'land');
+    padAt(next.padS1Ecef, v.guidance.padRadius, COLOR_BOOSTER,
+      isRTLS(v.guidance) ? 'land' : 'ocean');
+    if (next.padS2Ecef) {
+      padAt(next.padS2Ecef, v.guidance.padRadius, COLOR_VEHICLE,
+        isOceanAt(next.padS2Ecef) ? 'ocean' : 'land');
+    }
 
     // 飞行体
     // 整流罩质量为 0 时相位机根本不会发抛罩事件，模型上也就不该长这个锥头
@@ -1060,9 +1116,24 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
   /** 开始拖动即中断滑移，镜头立刻交还给用户 */
   canvas.addEventListener('pointerdown', () => { camGlide = null; });
 
+  /**
+   * OrbitControls 在**构造时**把 camera.up 拍成轨道极轴（内部 _quat），之后不再看它。
+   * 我们的 up 是当地天顶，与默认的 +Y 几乎垂直 —— 不同步的话极轴留在世界 Y 上，
+   * 左右拖动变成上下转、上下拖动变成左右转。每次改 up 都要把 _quat 重算一遍。
+   * （官方控件无公开 API，字段名与 three 版本耦合；字段不在时静默跳过，退化为旧行为。）
+   */
+  const WORLD_Y = new THREE.Vector3(0, 1, 0);
+  function syncOrbitAxis() {
+    const c = controls as unknown as { _quat?: THREE.Quaternion; _quatInverse?: THREE.Quaternion };
+    if (!c._quat || !c._quatInverse) return;
+    c._quat.setFromUnitVectors(camera.up, WORLD_Y);
+    c._quatInverse.copy(c._quat).invert();
+  }
+
   /** 切换跟随目标：首次直接就位，其后从当前机位滑过去。 */
   function retarget(eyeUp: THREE.Vector3) {
     camera.up.copy(eyeUp);
+    syncOrbitAxis();
     if (lastFocusKey === '') {
       camera.position.copy(shotNow.eye);
       controls.target.copy(shotNow.look);
@@ -1116,10 +1187,12 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
         / (NEAREST_SCREEN_FRACTION * FRAME_HEIGHT_PER_DISTANCE);
       controls.maxDistance = recoveryExtent;
       if (needsReframe || chosen.key !== lastFocusKey) {
+        // 本帧 retarget：snap 已就位、glide 由 redraw 推进 ——
+        // 都不能再走下面的 offset 跟随，它会用上一个目标的 prevLook
+        // 算出一根横跨半个地球的偏移，把机位甩到距离钳制的最远端。
         retarget(toVec(enuFrame(toWorld(chosen.f.pos, chosen.tf)).up));
         lastFocusKey = chosen.key;
-      }
-      if (!camGlide) {
+      } else if (!camGlide) {
         // 跟随时保留用户选定的方位与距离，只把镜头平移到新的目标上
         const offset = camera.position.clone().sub(prevLook);
         controls.target.copy(shot.look);
@@ -1153,6 +1226,10 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
       if (k >= 1) camGlide = null;
     }
     controls.update();
+    // 机位降到云层高度附近时把云淡出 —— 单面的云壳被穿越的那一帧会整片消失
+    const camAlt = altitudeOf([camera.position.x, camera.position.y, camera.position.z]);
+    (cloudMesh.material as THREE.MeshLambertMaterial).opacity = Math.min(1, Math.max(0,
+      (camAlt - CLOUD_FADE_BOTTOM) / (CLOUD_FADE_TOP - CLOUD_FADE_BOTTOM)));
     renderer.render(scene, camera);
   }
 

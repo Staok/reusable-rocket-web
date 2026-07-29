@@ -27,8 +27,11 @@ const AUTO_LEAD_SECONDS = 9;
 const AUTO_MAX = 260;
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
-/** 弧线在 viewBox 里的横向起止与下垂量 —— 向下弯，和发射直播里的一样 */
-const ARC = { x0: 26, x1: 974, y: 22, sag: 62 };
+/**
+ * 弧线形状：两端在 y 处、中点拱到 y − rise ——
+ * 两边向下弯的一道地平线弧，发射直播的时间轴就是这样。
+ */
+const ARC = { x0: 26, x1: 974, y: 74, rise: 44 };
 /**
  * 每个「事件之间的区段」至少占弧长的这个比例。
  * 纯按时间比例排布的话，起飞到着陆的十来个节点会全挤在最左边几个像素里，
@@ -68,7 +71,7 @@ function makeStagePanel(label: string, side: 'left' | 'right') {
   const meter = el('div', 'tl-meter');
   const fill = el('i');
   meter.append(fill);
-  // 燃料条下面的两行小遥测：这一级此刻的高度与速度
+  // 燃料条（就是燃料的全部表达，不再另配数字）下面是两行小遥测：高度与速度
   const stats = el('div', 'tl-stats');
   const altRow = el('span', 'tl-stat');
   const altVal = el('b', undefined, '—');
@@ -78,9 +81,7 @@ function makeStagePanel(label: string, side: 'left' | 'right') {
   spdRow.append(el('span', undefined, '速度'), spdVal);
   stats.append(altRow, spdRow);
   const cap = el('div', 'tl-stage-cap');
-  const name = el('span', undefined, label);
-  const pct = el('b', undefined, '—');
-  cap.append(name, pct);
+  cap.append(el('span', undefined, label));
   box.append(meter, stats, cap);
 
   return {
@@ -113,7 +114,6 @@ function makeStagePanel(label: string, side: 'left' | 'right') {
       });
       const f = Math.max(0, Math.min(1, frac));
       fill.style.width = `${f * 100}%`;
-      pct.textContent = `${Math.round(f * 100)}%`;
       altVal.textContent = alt === null ? '—' : distance(Math.max(0, alt));
       spdVal.textContent = spd === null ? '—' : fmtSpeed(Math.max(0, spd));
     },
@@ -132,7 +132,8 @@ export function createTimeline(): Timeline {
     class: 'tl-svg', viewBox: '0 0 1000 96', preserveAspectRatio: 'none',
     role: 'slider', 'aria-label': '任务时间轴', 'aria-valuemin': '0', tabindex: '0',
   });
-  const d = `M ${ARC.x0} ${ARC.y} Q 500 ${ARC.y + ARC.sag} ${ARC.x1} ${ARC.y}`;
+  // 二次贝塞尔的顶点在控制点一半处：控制点抬 2·rise，中点正好拱起 rise
+  const d = `M ${ARC.x0} ${ARC.y} Q 500 ${ARC.y - 2 * ARC.rise} ${ARC.x1} ${ARC.y}`;
   svg.append(svgEl('path', { d, class: 'tl-arc-bg' }));
   const arcFill = svgEl('path', { d, class: 'tl-arc-fill', pathLength: 1 });
   arcFill.setAttribute('stroke-dasharray', '0 1');

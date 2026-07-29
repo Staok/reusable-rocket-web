@@ -303,3 +303,34 @@ if ('IntersectionObserver' in window) {
 
 refreshAll();
 requestAnimationFrame(frame);
+
+// ── 端到端自测钩子 ──────────────────────────────────────────────────────
+// ?e2e 时暴露驱动句柄：无合成器的环境里 rAF 不触发、播放循环不跑，
+// 自测脚本用 seek 同步驱动回放（seek → applyTime → 渲染同步完成），
+// 并在同一个任务里抓取画面检查全程连续性。正常访问完全不受影响。
+if (new URLSearchParams(location.search).has('e2e')) {
+  Object.assign(window as object, {
+    __e2e: {
+      launch: () => void launch(),
+      ready: () => solution !== null,
+      duration: () => solution?.duration ?? 0,
+      events: () => solution?.events.map((e) => ({ t: e.t, label: e.label })) ?? [],
+      seek(t: number) {
+        timeline.setPlaying(false);
+        timeline.seek(t);
+      },
+      setCamera(i: number) { camButtons[i]?.click(); },
+      /** 机位距离在可用区间里的对数比例，用于自检相机是否真的跟到了目标 */
+      zoom: () => scene?.zoomFraction() ?? -1,
+      /** 当前三维画面的缩略图（PNG dataURL）。必须与 seek 同一任务内调用。 */
+      shot(w = 160): string {
+        const c = byId<HTMLCanvasElement>('scene');
+        const s = document.createElement('canvas');
+        s.width = w;
+        s.height = Math.max(1, Math.round((w * c.height) / Math.max(1, c.width)));
+        s.getContext('2d')!.drawImage(c, 0, 0, s.width, s.height);
+        return s.toDataURL('image/png');
+      },
+    },
+  });
+}

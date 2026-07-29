@@ -1078,6 +1078,90 @@ function solveStage2Recovery(
   return { report: solveDescent(base, vehicle.guidance, track, events), padEcef: base.padEcef };
 }
 
+/** 处置点火把近地点压到这个高度 [m]，保证一圈之内被大气捕获。 */
+const DISPOSAL_PERIGEE = -60_000;
+/** 再入界面高度 [m]，穿过它就算回到大气层 */
+const REENTRY_INTERFACE = 85_000;
+
+/**
+ * 二级离轨处置：部署完就用剩余推进剂逆行制动，受控再入坠入海域 ——
+ * 真实任务不会把一枚整箭大小的太空垃圾留在轨道上。
+ * 处置只需把近地点压进大气，与「回收」（着陆，暂未开放）是两回事。
+ * 返回战报里 stage2 一栏的说明文字。
+ */
+function disposeStage2(
+  vehicle: Vehicle, t0: number, start: BodyState, omega: number,
+  track: Track, events: MissionEvent[],
+): string {
+  const forces = recoveryForces(vehicle.stage2, omega);
+
+  // 在轨滑行拉开与荷载的距离
+  let r = propagate(start, t0, {
+    forces,
+    control: coasting,
+    stop: (_b, t) => (t >= t0 + DEPLOY_TO_DEORBIT ? 'go' : null),
+    maxDuration: DEPLOY_TO_DEORBIT,
+    track,
+  });
+
+  const burnStart = r.t;
+  r = propagate(r.body, r.t, {
+    forces,
+    control: (b) => ({ throttle: 1, dir: retrogradeHorizontal(b.pos, b.vel) }),
+    stop: (b) => {
+      if (b.propellant <= 0) return 'dry';
+      if (orbitElements(b.pos, b.vel).periapsisAlt <= DISPOSAL_PERIGEE) return 'done';
+      return null;
+    },
+    maxDuration: 500,
+    track,
+  });
+  events.push({
+    t: burnStart, key: 's2-disposal', label: '二级处置点火',
+    detail: '部署完成，逆行制动压低近地点 —— 受控再入，不留轨道垃圾',
+  });
+
+  if (r.reason === 'dry' && orbitElements(r.body.pos, r.body.vel).periapsisAlt > 0) {
+    events.push({
+      t: r.t, key: 's2-disposal-dry', label: '处置推进剂耗尽',
+      detail: '近地点未能压入大气，二级残留轨道',
+    });
+    propagate(r.body, r.t, {
+      forces,
+      control: coasting,
+      stop: (b) => (altitudeOf(b.pos) <= 0 ? 'ground' : null),
+      maxDuration: 2500,
+      track,
+    });
+    return '处置推进剂不足，残留轨道';
+  }
+
+  // 滑行到再入界面，再一路到溅落
+  r = propagate(r.body, r.t, {
+    forces,
+    control: coasting,
+    stop: (b) => (altitudeOf(b.pos) <= REENTRY_INTERFACE ? 'entry' : null),
+    maxDuration: 4000,
+    track,
+  });
+  events.push({
+    t: r.t, key: 's2-entry', label: '二级再入大气',
+    detail: '无热防护的箭体在再入中解体烧蚀，残片落向开阔海域',
+  });
+  r = propagate(r.body, r.t, {
+    forces,
+    control: coasting,
+    stop: (b) => (altitudeOf(b.pos) <= 0 ? 'splash' : null),
+    maxDuration: 1200,
+    track,
+  });
+  events.push({
+    t: r.t, key: 's2-splash', label: '二级残骸溅落',
+    detail: '处置完成，轨道上只留下荷载',
+  });
+  return '已受控离轨处置，残骸落入开阔海域';
+}
+
 // ── 顶层求解 ───────────────────────────────────────────────────────────────
 
 export function solveMission(vehicle: Vehicle): MissionSolution {
@@ -1134,8 +1218,13 @@ export function solveMission(vehicle: Vehicle): MissionSolution {
       const result = solveStage2Recovery(vehicle, deploy.t, deploy.body, omega, upper, events);
       stage2Report = result.report;
       padS2Ecef = result.padEcef;
+    } else if (ascent.orbitAchieved) {
+      // 不回收 ≠ 不管：部署完做处置点火，受控再入
+      stage2Report = noSuccess(
+        disposeStage2(vehicle, deploy.t, deploy.body, omega, upper, events), false,
+      );
     } else {
-      // 不回收：让二级在轨滑行，保证时间轴上仍能看到它
+      // 没入轨：二级本来就在弹道上，让它落完
       propagate(deploy.body, deploy.t, {
         forces: recoveryForces(vehicle.stage2, omega),
         control: coasting,

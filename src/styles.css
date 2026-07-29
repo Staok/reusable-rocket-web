@@ -872,6 +872,17 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
   display: block; height: 100%; background: rgba(255, 255, 255, 0.72);
   transition: width 0.12s linear;
 }
+/* 燃料条下的两行小遥测：高度 / 速度 */
+.tl-stats { display: flex; flex-direction: column; gap: 1px; margin-top: 5px; }
+.tl-stat {
+  display: flex; justify-content: space-between; align-items: baseline;
+  font-size: 10.5px; color: var(--text-3); letter-spacing: 0.05em;
+}
+.tl-stat b {
+  font-family: var(--mono); font-weight: 500; font-size: 11px;
+  color: var(--text-2); font-variant-numeric: tabular-nums;
+}
+
 .tl-stage-cap {
   display: flex; justify-content: space-between; align-items: baseline;
   margin-top: 5px; font-size: 11px; color: var(--text-3); letter-spacing: 0.06em;

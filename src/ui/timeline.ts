@@ -17,7 +17,7 @@ import {
   type MissionEvent, type MissionSolution, type Track,
 } from '../sim/mission';
 import { engineOffsets, thrustAt, type Stage } from '../sim/vehicle';
-import { byId, el, missionTime } from './format';
+import { byId, distance, el, missionTime, speed as fmtSpeed } from './format';
 
 /** 0 表示「自动」：按距最近事件的远近动态变速。 */
 const SPEEDS = [0, 1, 5, 20, 100];
@@ -68,11 +68,20 @@ function makeStagePanel(label: string, side: 'left' | 'right') {
   const meter = el('div', 'tl-meter');
   const fill = el('i');
   meter.append(fill);
+  // 燃料条下面的两行小遥测：这一级此刻的高度与速度
+  const stats = el('div', 'tl-stats');
+  const altRow = el('span', 'tl-stat');
+  const altVal = el('b', undefined, '—');
+  altRow.append(el('span', undefined, '高度'), altVal);
+  const spdRow = el('span', 'tl-stat');
+  const spdVal = el('b', undefined, '—');
+  spdRow.append(el('span', undefined, '速度'), spdVal);
+  stats.append(altRow, spdRow);
   const cap = el('div', 'tl-stage-cap');
   const name = el('span', undefined, label);
   const pct = el('b', undefined, '—');
   cap.append(name, pct);
-  box.append(meter, cap);
+  box.append(meter, stats, cap);
 
   return {
     node: box,
@@ -93,8 +102,11 @@ function makeStagePanel(label: string, side: 'left' | 'right') {
         engines.push(dot);
       }
     },
-    /** lit：正在工作的台数（可含小数）；thr：油门 0..1；frac：剩余推进剂比例 */
-    set(lit: number, thr: number, frac: number) {
+    /**
+     * lit：正在工作的台数（可含小数）；thr：油门 0..1；frac：剩余推进剂比例；
+     * alt / spd：这一级此刻的高度 [m] 与相对大气速度 [m/s]，null 表示尚无数据。
+     */
+    set(lit: number, thr: number, frac: number, alt: number | null, spd: number | null) {
       engines.forEach((dot, i) => {
         const on = Math.max(0, Math.min(1, lit - i));
         dot.setAttribute('opacity', String(0.14 + on * thr * 0.86));
@@ -102,6 +114,8 @@ function makeStagePanel(label: string, side: 'left' | 'right') {
       const f = Math.max(0, Math.min(1, frac));
       fill.style.width = `${f * 100}%`;
       pct.textContent = `${Math.round(f * 100)}%`;
+      altVal.textContent = alt === null ? '—' : distance(Math.max(0, alt));
+      spdVal.textContent = spd === null ? '—' : fmtSpeed(Math.max(0, spd));
     },
   };
 }
@@ -244,12 +258,18 @@ export function createTimeline(): Timeline {
    */
   function stageState(tracks: Track[], stage: Stage) {
     const total = stage.propellantTotal;
-    const from = (f: { propellant: number; throttle: number; thrust: number; alt: number }) => {
+    const from = (
+      f: { propellant: number; throttle: number; thrust: number; alt: number; speed: number },
+    ) => {
       const perEngine = thrustAt(stage, f.alt, 1);
       const lit = f.throttle > 0.01 && perEngine > 0
         ? Math.min(stage.engineCount, f.thrust / (perEngine * f.throttle))
         : 0;
-      return { lit, thr: f.throttle, frac: total > 0 ? f.propellant / total : 0 };
+      return {
+        lit, thr: f.throttle,
+        frac: total > 0 ? f.propellant / total : 0,
+        alt: f.alt as number | null, spd: f.speed as number | null,
+      };
     };
     // 活跃的轨迹优先；全结束了才用停帧（后面的轨迹覆盖前面的 —— 一级的
     // 故事是 stack → booster，最终状态在 booster 那条上）
@@ -260,7 +280,9 @@ export function createTimeline(): Timeline {
       if (!s.held) return from(s.f);
       ended = s;
     }
-    return ended ? { ...from(ended.f), lit: 0, thr: 0 } : { lit: 0, thr: 0, frac: 1 };
+    return ended
+      ? { ...from(ended.f), lit: 0, thr: 0 }
+      : { lit: 0, thr: 0, frac: 1, alt: null, spd: null };
   }
 
   function render() {
@@ -287,9 +309,10 @@ export function createTimeline(): Timeline {
 
     if (sol) {
       const s1 = stageState([sol.stack, sol.booster], sol.vehicle.stage1);
-      panelS1.set(s1.lit, s1.thr, s1.frac);
+      panelS1.set(s1.lit, s1.thr, s1.frac, s1.alt, s1.spd);
       const s2 = stageState([sol.upper], sol.vehicle.stage2);
-      panelS2.set(s2.lit, s2.thr, s2.frac);
+      // 分离前二级还坐在整箭上，高度与速度就是整箭的（推进剂仍按自己的算）
+      panelS2.set(s2.lit, s2.thr, s2.frac, s2.alt ?? s1.alt, s2.spd ?? s1.spd);
     }
   }
 

@@ -71,6 +71,18 @@ const GLOBE_TILT = (38 * Math.PI) / 180;
 const GLOBE_DISTANCE = 3.2;
 
 /**
+ * 箭体姿态的低通时间常数 [s]（任务时间）。制导指令在相位切换处是阶跃的 ——
+ * 分离后从顺航向瞬间变成逆航向（180°）、着陆点火时从大倾角瞬间指回竖直。
+ * 真实箭体靠冷气推进器转过去，要花十来秒；按 e^(-t/τ) 收敛，
+ * τ=3 s 时掉头动画约 9 秒转完 95%，与真实翻转同量级。快进时步长大、一步到位。
+ */
+const ATTITUDE_TAU = 3;
+/** 拖动时间轴跳过这么多秒以上就不演姿态过渡，直接摆到目标姿态 */
+const ATTITUDE_SNAP_SECONDS = 15;
+/** 切换跟随目标时镜头滑过去的时长 [ms]（墙钟）—— 部署瞬间不再瞬移拉近 */
+const CAM_GLIDE_MS = 1100;
+
+/**
  * 四个视角。前三个都在分离/部署之前跟随它当时所属的那个飞行体，
  * 于是每一个都是一条连续的故事线，而不是从半路凭空出现。
  */
@@ -772,6 +784,8 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     sol = next;
     needsReframe = true;
     lastFocusKey = '';
+    camGlide = null;
+    lastMissionT = NaN;
     const v = next.vehicle;
 
     // 太阳按发射场摆成"当地上午"：偏东、仰角约 40°。
@@ -872,15 +886,22 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
 
   /** 模型局部的箭体轴向，复用避免每帧为四个飞行体各新建一个矢量。 */
   const MODEL_AXIS = new THREE.Vector3(0, 1, 0);
+  const targetQuat = new THREE.Quaternion();
 
   /** 惯性系矢量 → 地固系。位置与姿态都要转，否则箭体会绕着自己的轴慢慢歪掉。 */
   const toWorld = (v: Vec3, t: number): Vec3 => rotateZ(v, -(sol?.omega ?? 0) * t);
 
-  /** 让模型的 +Y 轴对齐推力方向（即箭体轴向）。 */
-  function orient(obj: THREE.Object3D, dir: Vec3, pos: THREE.Vector3) {
+  /**
+   * 让模型的 +Y 轴转向推力方向（即箭体轴向）。
+   * alpha 是本帧的收敛比例（1 = 直接摆到位）—— 姿态指令是阶跃的，
+   * 箭体本身不是，低通之后掉头与扶正都是转过去的，不再瞬变。
+   */
+  function orient(obj: THREE.Object3D, dir: Vec3, pos: THREE.Vector3, alpha: number) {
     const axis = toVec(dir);
     if (axis.lengthSq() < 1e-9) axis.copy(pos).normalize();
-    obj.quaternion.setFromUnitVectors(MODEL_AXIS, axis.normalize());
+    targetQuat.setFromUnitVectors(MODEL_AXIS, axis.normalize());
+    if (alpha >= 1) obj.quaternion.copy(targetQuat);
+    else obj.quaternion.slerp(targetQuat, alpha);
   }
 
   /**
@@ -888,42 +909,67 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
    * holdAtEnd：轨迹结束后停在最后一帧（sampleHeld）—— 着陆的一级要一直
    * 立在场坪上，而不是在触地那一刻凭空消失。stack 不停帧：它分裂成了两截。
    */
+  interface PlaceOptions {
+    alpha: number;
+    plume?: THREE.Mesh | null;
+    /** 轨迹结束后停在最后一帧（sampleHeld）—— 着陆的一级要一直立在场坪上 */
+    hold?: boolean;
+    /**
+     * 首次出现时从谁那里继承姿态。分离后一级的姿态指令直接就是逆航向
+     * （与整箭差 180°），不继承的话它会以掉转好的头凭空出现。
+     */
+    inheritFrom?: THREE.Object3D | null;
+  }
+
   function place(
-    mesh: THREE.Object3D | null, key: string, t: number, source: Track,
-    plumeMesh?: THREE.Mesh | null, holdAtEnd = false,
+    mesh: THREE.Object3D | null, key: string, t: number, source: Track, o: PlaceOptions,
   ): void {
     const spriteMarker = markers.get(key);
     if (!mesh) return;
     let s: { f: BodyFrame; tf: number; held: boolean } | null;
-    if (holdAtEnd) s = sampleHeld(source, t);
+    if (o.hold) s = sampleHeld(source, t);
     else {
       const f = sampleActive(source, t);
       s = f && { f, tf: t, held: false };
     }
     mesh.visible = s !== null;
     if (spriteMarker) spriteMarker.visible = s !== null;
-    if (!s) return;
+    if (!s) {
+      // 消失（含倒带）后再出现按首现处理
+      mesh.userData.hadPose = false;
+      return;
+    }
 
     // 停帧后整套位姿都不再变化，摆一次就够了
     if (s.held && mesh.userData.heldTf === s.tf) return;
     mesh.userData.heldTf = s.held ? s.tf : undefined;
 
+    // 首现：能继承前驱姿态就从那里转过来，否则直接摆到位。
+    // 停帧 snap 与最后活跃帧连续，不产生跳变。
+    let alpha = s.held ? 1 : o.alpha;
+    if (!mesh.userData.hadPose) {
+      if (!s.held && o.inheritFrom?.userData.hadPose) {
+        mesh.quaternion.copy(o.inheritFrom.quaternion);
+      } else alpha = 1;
+      mesh.userData.hadPose = true;
+    }
+
     const p = toWorld(s.f.pos, s.tf);
     mesh.position.set(p[0], p[1], p[2]);
-    orient(mesh, toWorld(s.f.dir, s.tf), mesh.position);
+    orient(mesh, toWorld(s.f.dir, s.tf), mesh.position, alpha);
     spriteMarker?.position.copy(mesh.position);
-    if (plumeMesh) {
+    if (o.plume) {
       // 尾焰长度要按**实际推力**画，而不是油门开度：上升段点 9 台、再入点 3 台、
       // 着陆只点 1 台，三者油门都可能是 1.0，但推力差着九倍。停帧后一律熄灭。
-      const maxThrust = plumeMesh.userData.maxThrust as number;
+      const maxThrust = o.plume.userData.maxThrust as number;
       const frac = s.held ? 0
         : maxThrust > 0 ? Math.min(1, s.f.thrust / maxThrust) : s.f.throttle;
-      plumeMesh.visible = frac > 0.01;
+      o.plume.visible = frac > 0.01;
       const scale = 0.35 + frac * 1.3;
-      const radius = plumeMesh.userData.radius as number;
-      plumeMesh.scale.set(1, scale, 1);
-      plumeMesh.position.y = -radius * 4 * scale;
-      (plumeMesh.material as THREE.MeshBasicMaterial).opacity = 0.28 + frac * 0.55;
+      const radius = o.plume.userData.radius as number;
+      o.plume.scale.set(1, scale, 1);
+      o.plume.position.y = -radius * 4 * scale;
+      (o.plume.material as THREE.MeshBasicMaterial).opacity = 0.28 + frac * 0.55;
     }
   }
 
@@ -1004,16 +1050,54 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     };
   }
 
+  /** 换目标时的镜头滑移：从按下那一刻的机位缓动到新目标的构图。 */
+  let camGlide: { eye: THREE.Vector3; look: THREE.Vector3; start: number } | null = null;
+  /** 当前目标的默认构图，update 每帧写入 —— 暂停时滑移仍要有终点可去 */
+  const shotNow = { eye: new THREE.Vector3(), look: new THREE.Vector3() };
+  /** 上一次 update 的任务时刻，用于姿态低通的步长 */
+  let lastMissionT = NaN;
+
+  /** 开始拖动即中断滑移，镜头立刻交还给用户 */
+  canvas.addEventListener('pointerdown', () => { camGlide = null; });
+
+  /** 切换跟随目标：首次直接就位，其后从当前机位滑过去。 */
+  function retarget(eyeUp: THREE.Vector3) {
+    camera.up.copy(eyeUp);
+    if (lastFocusKey === '') {
+      camera.position.copy(shotNow.eye);
+      controls.target.copy(shotNow.look);
+      camGlide = null;
+    } else {
+      camGlide = {
+        eye: camera.position.clone(), look: controls.target.clone(),
+        start: performance.now(),
+      };
+    }
+    needsReframe = false;
+  }
+
   function update(t: number) {
     if (!sol) return;
 
     // 地固系渲染：地面不动，星空按 −ω·t 转 —— 站在地上看到的就是这样
     skyGroup.rotation.z = -sol.omega * t;
 
-    place(stackMesh, 'stack', t, sol.stack, plume);
-    place(boosterMesh, 'booster', t, sol.booster, boosterPlume, true);
-    place(upperMesh, 'upper', t, sol.upper, upperPlume, true);
-    place(payloadMesh, 'payload', t, sol.payload, null, true);
+    // 姿态低通的本帧收敛比例。快进与拖动大跳直接摆到位
+    const dt = Math.abs(t - lastMissionT);
+    lastMissionT = t;
+    const attitudeAlpha = !Number.isFinite(dt) || dt > ATTITUDE_SNAP_SECONDS
+      ? 1 : 1 - Math.exp(-dt / ATTITUDE_TAU);
+
+    place(stackMesh, 'stack', t, sol.stack, { alpha: attitudeAlpha, plume });
+    place(boosterMesh, 'booster', t, sol.booster, {
+      alpha: attitudeAlpha, plume: boosterPlume, hold: true, inheritFrom: stackMesh,
+    });
+    place(upperMesh, 'upper', t, sol.upper, {
+      alpha: attitudeAlpha, plume: upperPlume, hold: true, inheritFrom: stackMesh,
+    });
+    place(payloadMesh, 'payload', t, sol.payload, {
+      alpha: attitudeAlpha, hold: true, inheritFrom: upperMesh,
+    });
     if (fairingMesh) fairingMesh.visible = t < fairingJettisonTime;
 
     for (const trail of trails) {
@@ -1025,41 +1109,49 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     const chosen = target === 'globe' ? null : followed(t);
     if (chosen) {
       const shot = frameShot(chosen.f, chosen.tf, chosen.size);
-      controls.target.copy(shot.look);
+      shotNow.eye.copy(shot.eye);
+      shotNow.look.copy(shot.look);
       // 最近拉到目标占半个画面；最远拉到能把一级回收的整条弹道装进画面
       controls.minDistance = chosen.size
         / (NEAREST_SCREEN_FRACTION * FRAME_HEIGHT_PER_DISTANCE);
       controls.maxDistance = recoveryExtent;
       if (needsReframe || chosen.key !== lastFocusKey) {
-        camera.up.copy(toVec(enuFrame(toWorld(chosen.f.pos, chosen.tf)).up));
-        camera.position.copy(shot.eye);
-        needsReframe = false;
+        retarget(toVec(enuFrame(toWorld(chosen.f.pos, chosen.tf)).up));
         lastFocusKey = chosen.key;
-      } else {
+      }
+      if (!camGlide) {
         // 跟随时保留用户选定的方位与距离，只把镜头平移到新的目标上
         const offset = camera.position.clone().sub(prevLook);
+        controls.target.copy(shot.look);
         camera.position.copy(shot.look).add(offset);
       }
       prevLook.copy(shot.look);
     } else {
       const shot = globeShot();
-      controls.target.copy(shot.look);
+      shotNow.eye.copy(shot.eye);
+      shotNow.look.copy(shot.look);
       controls.minDistance = EARTH_RADIUS * 1.15;
       controls.maxDistance = EARTH_RADIUS * 30;
       if (needsReframe || lastFocusKey !== 'globe') {
-        camera.up.copy(shot.up);
-        camera.position.copy(shot.eye);
-        needsReframe = false;
+        retarget(shot.up);
         lastFocusKey = 'globe';
       }
+      if (!camGlide) controls.target.copy(shot.look);
       prevLook.copy(shot.look);
     }
 
     redraw();
   }
 
-  /** 只推进相机阻尼并出一帧，不重算任何飞行体状态。 */
+  /** 只推进相机阻尼（与进行中的镜头滑移）并出一帧，不重算任何飞行体状态。 */
   function redraw() {
+    if (camGlide) {
+      const k = Math.min(1, (performance.now() - camGlide.start) / CAM_GLIDE_MS);
+      const ease = 1 - (1 - k) ** 3;
+      camera.position.lerpVectors(camGlide.eye, shotNow.eye, ease);
+      controls.target.lerpVectors(camGlide.look, shotNow.look, ease);
+      if (k >= 1) camGlide = null;
+    }
     controls.update();
     renderer.render(scene, camera);
   }
@@ -1090,6 +1182,7 @@ export function createScene(canvas: HTMLCanvasElement): SceneView {
     },
     /** 缩放条驱动：按对数插值设定机位距离，方位保持不变。 */
     setZoomFraction(f) {
+      camGlide = null;   // 用户动缩放条即接管镜头，滑移中断
       const lo = Math.max(1, controls.minDistance);
       const hi = Math.max(lo * 1.001, controls.maxDistance);
       const d = lo * (hi / lo) ** Math.min(1, Math.max(0, f));

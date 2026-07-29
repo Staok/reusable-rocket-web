@@ -44,6 +44,11 @@ export interface ParamSpec {
   source: string;
   kind?: 'number' | 'toggle' | 'choice';
   options?: ChoiceOption[];
+  /**
+   * 锁定原因。设置后参数被钉在默认值：clampParam 一律返回 def
+   * （拦下 URL、弹窗、滑块所有写入路径），控件渲染成不可点并显示这句话。
+   */
+  locked?: string;
 }
 
 /** 一级回收方式的取值 —— 参数表与 isRTLS() 共用，避免裸字面量。 */
@@ -96,8 +101,11 @@ const SPECS = [
   {
     key: 'stage2Recovery', label: '回收二级', unit: '', min: 0, max: 1, step: 1,
     def: 0, group: 'mission', primary: true, digits: 0, kind: 'toggle',
-    hint: '现役猎鹰 9 的二级是抛弃的，只有星舰在做轨道级回收。开启后二级会在部署荷载后离轨返回 —— 这是未来构型。',
-    source: '[模型] 无现役对应构型，纯属"如果二级也能回来会怎样"的推演。',
+    hint: '现役猎鹰 9 的二级是抛弃的，只有星舰在做轨道级回收。从轨道返回要耗散'
+      + '近 8 km/s 的动能，本模型的制导方案对这一构型尚无可行解，先锁定不开放。',
+    source: '[模型] 无现役对应构型。当前离轨-再入-着陆制导在全参数扫描下无一成功，'
+      + '与其提供一个必然失败的开关，不如明说 —— 待单独一轮制导工作后解锁。',
+    locked: '二级回收暂未开放：当前制导方案对轨道级返回尚无可行解',
   },
 
   // ── 一级 ───────────────────────────────────────────────────────────────
@@ -214,14 +222,16 @@ const SPECS = [
   {
     key: 's2ThrottleMin', label: '最小节流', unit: '%', min: 20, max: 100, step: 5,
     def: 40, group: 'stage2', digits: 0,
-    hint: '仅在开启二级回收时用于着陆减速。',
+    hint: '仅在二级回收的着陆减速段起作用 —— 该构型暂未开放，此参数目前不生效。',
     source: '真空版梅林可节流至 39%（约 360 kN）[M1D]。',
+    locked: '仅服务于二级回收，随该构型一并锁定',
   },
   {
     key: 's2RecoveryPropellant', label: '回收推进剂预留', unit: '%', min: 0, max: 40, step: 1,
     def: 14, group: 'stage2', digits: 0,
-    hint: '仅在开启二级回收时生效。从轨道返回要先离轨、再耗散近 8 km/s 的动能，代价远高于一级。',
+    hint: '仅在开启二级回收时生效 —— 该构型暂未开放，此预留目前不会被扣。',
     source: '[模型] 现役猎鹰 9 不回收二级，无实测数据可引。',
+    locked: '仅服务于二级回收，随该构型一并锁定',
   },
   {
     key: 'fairingMass', label: '整流罩质量', unit: 'kg', min: 0, max: 5000, step: 50,
@@ -302,6 +312,8 @@ export function defaultParams(): Params {
 /** 把某个参数钳制到合法区间并对齐到步长。 */
 export function clampParam(key: ParamKey, value: number): number {
   const s = PARAM_BY_KEY[key];
+  // 锁定的参数钉在默认值 —— URL、弹窗、滑块所有写入路径都从这里过
+  if (s.locked) return s.def;
   if (!Number.isFinite(value)) return s.def;
   const clamped = Math.max(s.min, Math.min(s.max, value));
   const snapped = Math.round((clamped - s.min) / s.step) * s.step + s.min;

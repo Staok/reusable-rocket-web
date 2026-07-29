@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { defaultParams, RECOVERY_RTLS, type Params } from '../src/sim/params';
+import {
+  clampParam, defaultParams, sanitizeParams, RECOVERY_RTLS, type Params,
+} from '../src/sim/params';
 import { buildVehicle } from '../src/sim/vehicle';
 import { solveMission } from '../src/sim/mission';
 import { computeBudget } from '../src/sim/budget';
@@ -87,5 +89,14 @@ describe('发射前预检', () => {
     const b = computeBudget(buildVehicle(defaultParams()));
     const sum = b.items.reduce((acc, i) => acc + (i.kind === 'need' ? i.value : -i.value), 0);
     expect(sum).toBeCloseTo(b.required, 6);
+  });
+
+  it('锁定的参数在任何写入路径下都钉在默认值', () => {
+    // 二级回收暂未开放：滑块 / 弹窗 / URL 都改不动它
+    expect(clampParam('stage2Recovery', 1)).toBe(0);
+    const fromUrl = sanitizeParams({ stage2Recovery: 1, s2ThrottleMin: 20 });
+    expect(fromUrl.stage2Recovery).toBe(0);
+    expect(fromUrl.s2ThrottleMin).toBe(40);
+    expect(buildVehicle(fromUrl).guidance.stage2Recovery).toBe(false);
   });
 });

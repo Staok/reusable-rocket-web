@@ -92,18 +92,37 @@ function makeInput(
 ): { nodes: HTMLElement[]; sync: () => void } & NumberInputs {
   const key = spec.key;
 
+  // 锁定的参数只展示不可改。clampParam 已把写入路径全拦下，
+  // 这里再把控件本身禁掉，鼠标悬停能看到锁定原因。
+  const lock = (nodes: HTMLElement[]) => {
+    if (!spec.locked) return;
+    for (const node of nodes) {
+      if (node instanceof HTMLInputElement || node instanceof HTMLButtonElement) {
+        node.disabled = true;
+      }
+      node.classList.add('is-locked');
+      node.title = spec.locked;
+      for (const b of Array.from(node.querySelectorAll('button, input'))) {
+        (b as HTMLButtonElement).disabled = true;
+      }
+    }
+  };
+
   if (spec.kind === 'toggle') {
     const sw = makeSwitch(spec, host.get(key), (v) => host.set(key, v));
+    lock([sw.node]);
     return { nodes: [sw.node], sync: () => sw.sync(host.get(key)) };
   }
   if (spec.kind === 'choice') {
     const seg = makeSegment(spec, host.get(key), (v) => host.set(key, v));
+    lock([seg.node]);
     return { nodes: [seg.node], sync: () => seg.sync(host.get(key)) };
   }
 
   const range = makeRange(spec, host.get(key));
   range.addEventListener('input', () => host.set(key, clampParam(key, Number(range.value))));
   if (!opts.withNumberBox) {
+    lock([range]);
     return {
       nodes: [range],
       sync: () => {
@@ -132,6 +151,7 @@ function makeInput(
   num.addEventListener('blur', commit);
   num.addEventListener('keydown', (e) => { if (e.key === 'Enter') commit(); });
 
+  lock([range, num]);
   return {
     nodes: [range, num],
     numberBox: num,

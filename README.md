@@ -49,11 +49,29 @@ npm run typecheck  # 只做类型检查
    git push -u origin main
    ```
 
-2. 打开仓库的 **Settings → Pages**，把 **Source** 设为 **GitHub Actions**。
+2. **（必做，且要先于第一次成功构建）** 打开仓库的 **Settings → Pages**，
+   在 **Build and deployment** 下把 **Source** 从 `Deploy from a branch` 改为 **`GitHub Actions`**。
+
+   > 这一步不能省。GitHub 不会因为你推了 workflow 就自动开启 Pages，
+   > 漏掉它 workflow 会在 `actions/configure-pages` 这步直接失败：
+   >
+   > ```
+   > HttpError: Not Found
+   > Get Pages site failed. Please verify that the repository has Pages enabled
+   > and configured to build using GitHub Actions
+   > ```
+   >
+   > 改完设置后，去 **Actions** 页面把失败的那次 run 点 **Re-run all jobs** 即可，不必重新推送。
+   >
+   > （`configure-pages` 有个 `enablement: true` 参数号称能自动开启，但它要求传入
+   > 额外的 PAT / GitHub App token，默认的 `GITHUB_TOKEN` 权限不够，所以这里不用它。）
 
 3. 回到 **Actions** 标签页，等待 `Deploy to GitHub Pages` 跑完（约一分钟）。
 
 4. 访问 `https://<你的用户名>.github.io/<仓库名>/`。
+
+> 仓库若是 **私有** 的，GitHub Pages 需要 Pro / Team 及以上套餐才能启用；
+> 免费账号请把仓库改为 Public。
 
 > **如果本项目是大仓库里的子目录**，需要在 workflow 的 `build` job 下加上工作目录，
 > 并把上传路径一并改掉：

@@ -707,6 +707,9 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
 .stage-wrap {
   position: relative; height: calc(100vh - var(--topbar-h));
   overflow: hidden; background: #010206;
+  /* 时间轴净空：底部时间轴（含右下角二级发动机盘）的最高点。
+     右缘的遥测按钮与遥测面板都要让过它，三处共用这一个量。 */
+  --tl-clearance: 256px;
 }
 #scene { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 
@@ -756,9 +759,13 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
 }
 .event-toast span { font-size: 13px; color: var(--text-2); }
 
-/* 右侧一列：视角按钮在上、缩放条在下，整列垂直居中 —— 视角与远近都归右手 */
+/* 右侧一列：视角按钮在上、缩放条在下 —— 视角与远近都归右手。
+   底部锚定：高视口下等效于"垂直居中再上提半档"（50% − 114px ≈ 中心上移
+   48px，列高约 325px），视口变矮时下缘钉在时间轴净空之上，
+   不会压到二级发动机盘，也不会压到同样让过净空的遥测按钮。 */
 .right-rail {
-  position: absolute; right: 12px; top: 50%; transform: translateY(-50%);
+  position: absolute; right: 12px;
+  bottom: max(calc(50% - 114px), calc(var(--tl-clearance) + 46px));
   z-index: 12; display: flex; flex-direction: column; align-items: center; gap: 8px;
 }
 /* 遥测曲线面板盖住画面右侧时，这一列让位 —— 看曲线的人不需要它 */
@@ -796,7 +803,7 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
 .zoom-rail input[type="range"]::-moz-range-track { width: 4px; background: rgba(255, 255, 255, 0.16); }
 
 .panel-toggle {
-  position: absolute; right: 16px; bottom: 202px; z-index: 12;
+  position: absolute; right: 16px; bottom: var(--tl-clearance); z-index: 12;
   background: rgba(4, 7, 15, 0.6); backdrop-filter: blur(12px);
   border: 1px solid var(--line); border-radius: 999px;
   padding: 7px 16px; cursor: pointer; font-size: 12.5px; color: var(--text-2);
@@ -806,7 +813,9 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
 
 .charts {
   position: absolute; right: 16px; top: 16px; z-index: 11;
-  width: min(340px, calc(100vw - 32px)); max-height: calc(100% - 200px);
+  width: min(340px, calc(100vw - 32px));
+  /* 下限兜底：宽而矮的视口（横屏手机）里净空扣完可能只剩几十像素 */
+  max-height: max(160px, calc(100% - var(--tl-clearance) - 16px));
   overflow-y: auto; display: none; flex-direction: column; gap: 10px;
   background: rgba(4, 7, 15, 0.62); backdrop-filter: blur(14px);
   border: 1px solid var(--line); border-radius: 14px; padding: 14px;
@@ -891,8 +900,13 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
 .tl-svg {
   flex: 1; display: block; min-width: 0; height: clamp(80px, 10vw, 108px);
   cursor: pointer; touch-action: none; overflow: visible;
+  /* 不用矩形描边当焦点环：点击聚焦会给整条弧罩上一圈突兀的框
+     （浏览器缺省环还会跟着系统强调色跑）。焦点指示改画在播放头上。 */
+  outline: none;
 }
-.tl-svg:focus-visible { outline: 2px solid rgba(255, 255, 255, 0.5); outline-offset: 4px; }
+.tl-svg:focus-visible .tl-arc-head line {
+  stroke-width: 3.5; filter: drop-shadow(0 0 7px rgba(255, 255, 255, 0.9));
+}
 .tl-arc-bg {
   fill: none; stroke: rgba(255, 255, 255, 0.14); stroke-width: 2.5; stroke-linecap: round;
 }
@@ -953,7 +967,7 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
 /* 右侧整列放不下（会顶进上方面板、底部时间轴）：视角按钮回到底部横排，
    缩放条单独回到右缘居中 —— 这套布局在任何高度都不裁剪。 */
 @media (max-height: 720px) {
-  .right-rail { position: static; transform: none; }
+  .right-rail { position: static; }
   .cam-bar {
     position: absolute; left: 50%; transform: translateX(-50%); bottom: 210px;
     flex-direction: row; border-radius: 999px; z-index: 12;
@@ -970,7 +984,7 @@ input[type="number"]:focus { outline: none; border-color: var(--data); }
   .hud { font-size: 11px; padding: 10px 12px; max-width: 172px; }
   .hud-right { display: none; }
   .charts { width: calc(100vw - 32px); max-height: 40%; }
-  .panel-toggle { bottom: 196px; }
+  .stage-wrap { --tl-clearance: 226px; }
   .cam-bar { padding: 4px; }
   .cam-bar button { padding: 5px 10px; font-size: 11.5px; }
   .wf-row { grid-template-columns: 92px 1fr 76px; gap: 9px; }

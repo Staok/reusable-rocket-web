@@ -47,6 +47,34 @@ export const lerp = (a: Vec3, b: Vec3, t: number): Vec3 => [
   a[2] + (b[2] - a[2]) * t,
 ];
 
+/** 两个单位矢量的夹角 [rad]。 */
+export const angleBetween = (a: Vec3, b: Vec3): number =>
+  Math.acos(Math.max(-1, Math.min(1, dot(a, b))));
+
+/** 单位矢量 a→b 的球面插值。夹角接近 180° 时旋转平面不定，调用方需用 slerpVia 规避。 */
+export function slerpUnit(a: Vec3, b: Vec3, k: number): Vec3 {
+  const ang = angleBetween(a, b);
+  const s = Math.sin(ang);
+  if (s < 1e-6) return k < 0.5 ? clone(a) : clone(b);
+  return normalize(lincomb(a, Math.sin((1 - k) * ang) / s, b, Math.sin(k * ang) / s));
+}
+
+/**
+ * a→b 的球面插值，路径经过 via；两段按各自弧长分配参数，角速度均匀。
+ * 用于掉头机动：a 与 b 可能相差 180°（旋转平面退化），经天顶一转就把
+ * 路径钉在铅垂面里 —— 恰好也是真实箭体抬头翻转的走法。
+ */
+export function slerpVia(a: Vec3, via: Vec3, b: Vec3, k: number): Vec3 {
+  const a1 = angleBetween(a, via);
+  const a2 = angleBetween(via, b);
+  const total = a1 + a2;
+  if (total < 1e-9) return clone(b);
+  const split = a1 / total;
+  return k <= split
+    ? slerpUnit(a, via, split > 1e-9 ? k / split : 1)
+    : slerpUnit(via, b, (k - split) / Math.max(1e-9, 1 - split));
+}
+
 /** 绕 Z 轴旋转 angle 弧度（用于地球自转）。 */
 export function rotateZ(a: Vec3, angle: number): Vec3 {
   const c = Math.cos(angle);

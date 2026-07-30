@@ -23,7 +23,7 @@ import {
   stage2AscentDirection, type LateralMode,
 } from './guidance';
 import {
-  clone, dot, lerp, lincomb, norm, normalize, rotateZ, sub, type Vec3,
+  clone, dot, lerp, lincomb, norm, normalize, rotateZ, slerpUnit, slerpVia, sub, type Vec3,
 } from './vec3';
 import {
   PAYLOAD_DRAG_AREA, PAYLOAD_DRAG_CD, exhaustVelocity, isRTLS, thrustAt,
@@ -35,6 +35,10 @@ import {
 const MECO_TO_SEPARATION = 3;
 /** 分离到二级点火的间隔 [s] */
 const SEPARATION_TO_IGNITION = 4;
+/** 分离后一级保持原姿态直线滑行的时间 [s] —— 先离远点再掉头 */
+const SEPARATION_TO_FLIP = 2;
+/** 冷气推进器把一级从顺航向转到回收姿态所需时间 [s]，与真实翻转同量级 */
+const FLIP_DURATION = 8;
 /** 二级入轨到荷载部署的间隔 [s] */
 const ORBIT_TO_DEPLOY = 20;
 /** 荷载部署到二级离轨点火的间隔 [s]（留出安全距离） */
@@ -45,6 +49,7 @@ const RTLS_PAD_OFFSET = 500;
 // ── 数据结构 ───────────────────────────────────────────────────────────────
 
 export interface BodyFrame {
+  /** 惯性系位置。锚点约定：指该飞行体的**尾部**（渲染网格的原点） */
   pos: Vec3;
   vel: Vec3;
   mass: number;
@@ -157,7 +162,9 @@ export function sampleTrack(track: Track, t: number): BodyFrame | null {
     vel: lerp(a.vel, b.vel, k),
     mass: mix(a.mass, b.mass),
     throttle: k < 0.5 ? a.throttle : b.throttle,
-    dir: k < 0.5 ? a.dir : b.dir,
+    // 姿态做球面插值：高轨道段记录间隔可达 2 s，掉头这类姿态机动
+    // 取最近帧会呈 45° 台阶。油门与推力仍取最近帧（点火/关机没有中间态）
+    dir: slerpUnit(a.dir, b.dir, k),
     propellant: mix(a.propellant, b.propellant),
     alt: mix(a.alt, b.alt),
     speed: mix(a.speed, b.speed),
@@ -539,8 +546,13 @@ function solveAscent(
     },
   };
 
+  // 锚点约定（见 BodyFrame.pos）：整箭与一级同锚（一级尾部），二级的尾部在
+  // 一级头顶 —— 分离时沿箭体轴向上移一个一级身位，二级才是"从一级头部分开"，
+  // 而不是瞬移下来与一级重叠。42 m 的偏移对公里尺度的弹道与轨道要素毫无影响。
+  const sepAxis = normalize(toSep.body.vel);
   let upper: BodyState = {
-    pos: toSep.body.pos, vel: toSep.body.vel,
+    pos: lincomb(toSep.body.pos, 1, sepAxis, v.stage1.height),
+    vel: toSep.body.vel,
     mass: v.stage2.dryMass + v.stage2.propellantTotal + v.fairingMass + v.payloadMass,
     propellant: v.stage2.propellantTotal,
   };
@@ -701,13 +713,14 @@ function solveAscent(
   upper = toDeploy.body;
 
   // 荷载的轨迹由顶层的在轨滑行 propagate 记录，它的首帧就在部署时刻，无需在此额外记一次。
-  // 分离弹簧给一个小推力把两者推开：不给的话荷载与二级会永远重合在同一点上，
-  // 三维回放里"荷载部署"这个事件看不出任何变化。动量守恒，二级反向获得相应速度。
-  const { up: deployUp } = enuFrame(upper.pos);
+  // 分离弹簧装在二级头部的适配器上，沿箭体轴向把荷载向前弹出：荷载从**二级头部**
+  // 出现并渐渐拉开，而不是凭空叠在二级尾部。动量守恒，二级反向获得相应速度。
+  const deployAxis = normalize(upper.vel);
   const upperMassAfter = upper.mass - v.payloadMass;
   const payload: BodyState = {
-    pos: upper.pos,
-    vel: lincomb(upper.vel, 1, deployUp, DEPLOY_SEPARATION_SPEED),
+    pos: lincomb(upper.pos, 1, deployAxis,
+      v.stage2.height + Math.sqrt(PAYLOAD_DRAG_AREA) / 2),
+    vel: lincomb(upper.vel, 1, deployAxis, DEPLOY_SEPARATION_SPEED),
     mass: v.payloadMass,
     propellant: 0,
   };
@@ -715,7 +728,7 @@ function solveAscent(
     ...upper,
     mass: upperMassAfter,
     vel: upperMassAfter > 0
-      ? lincomb(upper.vel, 1, deployUp,
+      ? lincomb(upper.vel, 1, deployAxis,
         (-DEPLOY_SEPARATION_SPEED * v.payloadMass) / upperMassAfter)
       : upper.vel,
   };
@@ -808,7 +821,7 @@ function runDescent(
     t = r.t;
     events?.push({
       t: input.t0, key: `${input.label}-boostback`, label: `${input.label} 反推点火`,
-      detail: `掉头返场，燃烧 ${input.boostbackDuration.toFixed(0)} s`,
+      detail: `冷气掉头已到位，点火 ${input.boostbackDuration.toFixed(0)} s 逆推返场`,
     });
   }
 
@@ -909,6 +922,44 @@ function runDescent(
 function naturalLandingSite(input: DescentInput, g: GuidanceConfig): Vec3 {
   const r = runDescent(input, g, { lateral: 'velocity' });
   return surfaceEcef(r.body.pos, r.t, input.omega);
+}
+
+/**
+ * 分离后的滑行掉头：先保持分离时的顺航向姿态直线滑行拉开距离，
+ * 再由冷气推进器把箭体经天顶转到回收姿态（RTLS 转水平逆行，ASDS 转逆行），
+ * 转到位反推才点火。姿态因此全程连续 —— 分离瞬间一级的发动机仍朝后下方，
+ * 绝不瞬间翻转成尾对尾贴着二级。
+ */
+function flipCoast(
+  start: BodyState, t0: number, stage: Stage, omega: number,
+  toHorizontal: boolean, track?: Track,
+): PropagateResult {
+  const total = SEPARATION_TO_FLIP + FLIP_DURATION;
+  /**
+   * 掉头起点的箭体轴向，进入翻转窗那一刻冻结。起点若跟着当前速度走，
+   * 近垂直弹道在窗内过顶时速度矢量会反向，插值路径跟着一帧翻转。
+   */
+  let from: Vec3 | null = null;
+  return propagate(start, t0, {
+    forces: recoveryForces(stage, omega),
+    control: (b, t) => {
+      const k = Math.min(1, Math.max(0, (t - t0 - SEPARATION_TO_FLIP) / FLIP_DURATION));
+      if (k <= 0) return { throttle: 0, dir: normalize(b.vel) };
+      from ??= norm(b.vel) > 1 ? normalize(b.vel) : enuFrame(b.pos).up;
+      const target = toHorizontal
+        ? retrogradeHorizontal(b.pos, b.vel)
+        : retrogradeDirection(b.pos, b.vel, omega);
+      return { throttle: 0, dir: slerpVia(from, enuFrame(b.pos).up, target, k) };
+    },
+    // 低空分离时掉头还没做完箭体就到地面了 —— 触地必须立即停机，
+    // 否则这 10 秒会积出一段负高度的轨迹，回放里一级穿地再弹回
+    stop: (b, t) => {
+      if (altitudeOf(b.pos) <= 0) return 'ground';
+      return t >= t0 + total ? 'done' : null;
+    },
+    maxDuration: total,
+    track,
+  });
 }
 
 /**
@@ -1184,26 +1235,38 @@ export function solveMission(vehicle: Vehicle): MissionSolution {
 
   if (ascent.separation) {
     const sep = ascent.separation;
+    // 滑行掉头只跑一次并直接记进一级轨迹；打靶与正式下降都从掉头后的状态出发
+    const flip = flipCoast(sep.body, sep.t, vehicle.stage1, omega, isRTLS(g), booster);
     const base: DescentInput = {
-      start: sep.body, t0: sep.t, stage: vehicle.stage1,
+      start: flip.body, t0: flip.t, stage: vehicle.stage1,
       padEcef: launchSiteEcef, boostbackDuration: 0, omega, label: '一级',
     };
 
+    // 返回发射场时着陆区设在发射工位旁不远处
     if (isRTLS(g)) {
-      // 返回发射场：着陆区设在发射工位旁不远处，反推时长用打靶法反解
       const { east } = enuFrame(launchSiteEcef);
       padS1Ecef = surfaceOf(lincomb(launchSiteEcef, 1, east, RTLS_PAD_OFFSET));
-      base.padEcef = padS1Ecef;
-      base.boostbackDuration = solveBoostbackDuration(
-        base, g, boostbackBudget(sep.body, vehicle.stage1),
-      );
-    } else {
-      // 海上平台：先算出箭体自然会停在哪里，再把驳船开过去
-      padS1Ecef = naturalLandingSite(base, g);
     }
-    base.padEcef = padS1Ecef;
 
-    stage1Report = solveDescent(base, g, booster, events);
+    if (flip.reason === 'ground') {
+      // 分离太低，掉头还没做完就触地 —— 没有任何回收余地，如实判着陆失败
+      if (!isRTLS(g)) padS1Ecef = surfaceEcef(flip.body.pos, flip.t, omega);
+      base.padEcef = padS1Ecef;
+      stage1Report = finishLanding(flip.body, flip.t, base, g, events, booster);
+    } else {
+      if (isRTLS(g)) {
+        // 反推时长用打靶法反解
+        base.padEcef = padS1Ecef;
+        base.boostbackDuration = solveBoostbackDuration(
+          base, g, boostbackBudget(flip.body, vehicle.stage1),
+        );
+      } else {
+        // 海上平台：先算出箭体自然会停在哪里，再把驳船开过去
+        padS1Ecef = naturalLandingSite(base, g);
+      }
+      base.padEcef = padS1Ecef;
+      stage1Report = solveDescent(base, g, booster, events);
+    }
   }
 
   // —— 二级回收（可选）与荷载在轨滑行 ——
